@@ -1398,11 +1398,17 @@ def desktop_user(name: str) -> tuple[dict[str, Any], str]:
     return d, user
 
 
+# Android goes on listing the image's own Chrome, under "Hidden system packages", after the Play Store has replaced it.
+CHROME_CHECK = """f=$( { pm path com.android.chrome | sed s/package://
+dumpsys package com.android.chrome | sed '/^Hidden system packages:/,$d' | grep -oE '/[^][ ,{}#]*[Tt]richrome[^][ ,{}#]*[.]apk'; } | sort -u)
+for x in $f; do [ -r "$x" ] || exit 0; done
+[ -n "$f" ] && grep -qF ExtensionInstallForcelist $f && { grep -qF external_update_url $f && echo runs || echo lacks; }"""
+
+
 def need_extension_chrome(d: dict[str, Any]) -> None:
     """The Play Store can replace the image's Chrome with a build for phones, which takes the policy but has no code to run
     extensions. The first string is in both, so a file that can't be searched doesn't count as a no."""
-    said = adb_out(d, "f=$(pm path com.android.chrome | sed s/package://; dumpsys package com.android.chrome | grep -oE '/[^ ,]*[Tt]richrome[^ ,]*[.]apk'); "
-                      "grep -qF ExtensionInstallForcelist $f && { grep -qF external_update_url $f && echo runs || echo lacks; }")
+    said = adb_out(d, CHROME_CHECK, 60)   # searches about 200 MB
     if said.strip() == "lacks":
         raise Fail(f"The Play Store has replaced Chrome on {d['name']} with a version that can't run extensions. On its screen, open Settings > Apps > "
                    "Chrome, then the menu at the top right > Uninstall updates (this clears Chrome's data), and try again. "

@@ -262,7 +262,7 @@ class Backend(unittest.TestCase):
         def out(d: dict[str, Any], command: str, timeout: int = 20) -> str:
             sent.append(command)
             answers = {"am get-current-user": "10", "dpm list-owners": f"User 10: admin={owner[0]}/.X,ProfileOwner", "settings --user 10 get": noted[0],
-                       "dumpsys activity": f"Set {int('Forcelist' in command)} app restrictions for com.android.chrome", "su 0 ls": f"Temp {ext}", "f=$(pm path": chrome[0]}
+                       "dumpsys activity": f"Set {int('Forcelist' in command)} app restrictions for com.android.chrome", "su 0 ls": f"Temp {ext}", "f=$( { pm path": chrome[0]}
             return next((v for k, v in answers.items() if command.startswith(k)), "")
         with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb_out", out), \
                 mock.patch.object(self.m, "adb_shell", lambda d, command: sent.append(command)), mock.patch.object(self.m, "fetch") as fetch:
@@ -276,13 +276,14 @@ class Backend(unittest.TestCase):
             self.assertNotIn("=", value)   # Test DPC would cut it there
             self.assertEqual(json.loads(value), [f"{ext};{url}"])
             self.assertIn(f"settings --user 10 put secure aemu_locked_extensions '{ext};{url}'", sent)
-            chrome[0] = "lacks"   # the Play Store's build
+            chrome[0], owner[0] = "lacks", ""   # the Play Store's build, on a desktop nothing manages yet
             sent.clear()
             for install in (lambda: self.m.cmd_lock_extension("desk", ext, None), lambda: self.m.cmd_extension("desk", ext)):
                 with self.assertRaisesRegex(self.m.Fail, "Uninstall updates"):
                     install()
-            self.assertFalse([c for c in sent if "set-app-restrictions" in c or "am start" in c])
-            chrome[0] = ""   # couldn't tell: carry on
+            self.assertFalse([c for c in sent if "set-app-restrictions" in c or "am start" in c or "dpm" in c])
+            fetch.assert_not_called()
+            chrome[0], owner[0] = "", "com.afwsamples.testdpc"   # couldn't tell: carry on
             self.m.cmd_lock_extension("desk", ext, None)
             for bad in ("http://a.example/x", "https://a.example/x' y", "https://a.example/;x", "file:///x"):
                 with self.assertRaises(self.m.Fail):
@@ -297,6 +298,23 @@ class Backend(unittest.TestCase):
             with self.assertRaisesRegex(self.m.Fail, "com.other.dpc"):
                 self.m.cmd_lock_extension("desk", ext, None)
             fetch.assert_not_called()
+
+    def test_which_chrome_runs_extensions(self) -> None:
+        def apk(name: str, text: str) -> str:
+            (self.base / name).write_text(text, encoding="utf-8")
+            return str(self.base / name)
+        full = apk("TrichromeLibrary.apk", "ExtensionInstallForcelist external_update_url")
+        phone, small = apk("base.apk", "ExtensionInstallForcelist"), apk("Chrome.apk", "")
+        phone_lib = apk("trichrome-phone.apk", "ExtensionInstallForcelist")
+        hidden = f"Hidden system packages:\n    usesLibraryFiles:\n      {full}"
+        for path, dump, said in ((small, f"    usesLibraryFiles:\n      {full}\n      {full}", "runs"),
+                                 (phone, hidden, "lacks"), (small, f"      {phone_lib}\n{hidden}", "lacks"),
+                                 (small, f"PCL[]{{PCL[/x.jar]#PCL[{full}]}}", "runs"),
+                                 (phone, f"      {self.base}/trichrome-gone.apk", ""), ("", "", "")):
+            fakes = 'pm() { echo "package:$P"; }; dumpsys() { echo "$D"; }; '
+            p = subprocess.run(["/bin/sh", "-c", fakes + self.m.CHROME_CHECK], env={**os.environ, "P": path, "D": dump},
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            self.assertEqual((p.stdout.strip(), p.stderr), (said, ""), dump)
 
     def test_rotate_goes_a_quarter_and_then_all_the_way_back(self) -> None:
         self.m.save_devices([self.dev, {**self.dev, "name": "desk", "type": "desktop", "slot": 2}])
