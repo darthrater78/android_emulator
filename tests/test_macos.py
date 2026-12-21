@@ -257,17 +257,33 @@ class Backend(unittest.TestCase):
         ext, store = "ddkjiahejlhfcafbddmgiahcphecmpfh", self.m.STORE_UPDATES
         self.m.STATE.mkdir(parents=True)
         self.m.save_devices([{**self.dev, "name": "desk", "type": "desktop"}, {**self.dev, "slot": 2}])
-        noted, owner, sent = [""], ["com.afwsamples.testdpc"], []
+        noted, owner, sent, chrome = [""], ["com.afwsamples.testdpc"], [], ["runs"]
 
         def out(d: dict[str, Any], command: str, timeout: int = 20) -> str:
             sent.append(command)
             answers = {"am get-current-user": "10", "dpm list-owners": f"User 10: admin={owner[0]}/.X,ProfileOwner", "settings --user 10 get": noted[0],
-                       "dumpsys activity": f"Set {int('Forcelist' in command)} app restrictions for com.android.chrome", "su 0 ls": f"Temp {ext}"}
+                       "dumpsys activity": f"Set {int('Forcelist' in command)} app restrictions for com.android.chrome", "su 0 ls": f"Temp {ext}", "f=$(pm path": chrome[0]}
             return next((v for k, v in answers.items() if command.startswith(k)), "")
         with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb_out", out), \
                 mock.patch.object(self.m, "adb_shell", lambda d, command: sent.append(command)), mock.patch.object(self.m, "fetch") as fetch:
             self.m.cmd_lock_extension("desk", ext, None)
             self.assertTrue(any(f'\'ExtensionInstallForcelist=["{ext};{store}"]\'' in c for c in sent))
+            url = "https://a.example/x?platform=ext&tenant=a%2Bb"
+            self.m.cmd_lock_extension("desk", ext, url)
+            policy = next(c for c in reversed(sent) if "set-app-restrictions" in c).split("'")[1]
+            key, _, value = policy.partition("=")
+            self.assertEqual(key, "ExtensionInstallForcelist")
+            self.assertNotIn("=", value)   # Test DPC would cut it there
+            self.assertEqual(json.loads(value), [f"{ext};{url}"])
+            self.assertIn(f"settings --user 10 put secure aemu_locked_extensions '{ext};{url}'", sent)
+            chrome[0] = "lacks"   # the Play Store's build
+            sent.clear()
+            for install in (lambda: self.m.cmd_lock_extension("desk", ext, None), lambda: self.m.cmd_extension("desk", ext)):
+                with self.assertRaisesRegex(self.m.Fail, "Uninstall updates"):
+                    install()
+            self.assertFalse([c for c in sent if "set-app-restrictions" in c or "am start" in c])
+            chrome[0] = ""   # couldn't tell: carry on
+            self.m.cmd_lock_extension("desk", ext, None)
             for bad in ("http://a.example/x", "https://a.example/x' y", "https://a.example/;x", "file:///x"):
                 with self.assertRaises(self.m.Fail):
                     self.m.cmd_lock_extension("desk", ext, bad)

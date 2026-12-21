@@ -1398,6 +1398,17 @@ def desktop_user(name: str) -> tuple[dict[str, Any], str]:
     return d, user
 
 
+def need_extension_chrome(d: dict[str, Any]) -> None:
+    """The Play Store can replace the image's Chrome with a build for phones, which takes the policy but has no code to run
+    extensions. The first string is in both, so a file that can't be searched doesn't count as a no."""
+    said = adb_out(d, "f=$(pm path com.android.chrome | sed s/package://; dumpsys package com.android.chrome | grep -oE '/[^ ,]*[Tt]richrome[^ ,]*[.]apk'); "
+                      "grep -qF ExtensionInstallForcelist $f && { grep -qF external_update_url $f && echo runs || echo lacks; }")
+    if said.strip() == "lacks":
+        raise Fail(f"The Play Store has replaced Chrome on {d['name']} with a version that can't run extensions. On its screen, open Settings > Apps > "
+                   "Chrome, then the menu at the top right > Uninstall updates (this clears Chrome's data), and try again. "
+                   "Once you're signed in to the Play Store there, turn off \"Enable auto update\" for Chrome.")
+
+
 def locked_extensions(d: dict[str, Any], user: str) -> dict[str, str]:
     """ID -> update URL. Noted on the device, so snapshots, clones and resets carry or drop it with the policy itself."""
     noted = adb_out(d, f"settings --user {user} get secure aemu_locked_extensions").split()
@@ -1431,7 +1442,9 @@ def manage_user(d: dict[str, Any], user: str) -> None:
 
 def apply_locked(d: dict[str, Any], user: str, wanted: dict[str, str]) -> None:
     value = " ".join(f"{ext};{url}" for ext, url in wanted.items())
-    policy = f"'ExtensionInstallForcelist={json.dumps([f'{ext};{url}' for ext, url in wanted.items()])}'" if wanted else ""
+    # Test DPC cuts the value at its second "=", and update URLs often have some; Chrome reads the JSON escape as the same character.
+    listed = json.dumps([f"{ext};{url}" for ext, url in wanted.items()]).replace("=", "\\u003d")
+    policy = f"'ExtensionInstallForcelist={listed}'" if wanted else ""
     said = adb_out(d, f"dumpsys activity service {DPC_PKG}/.DeviceAdminService set-app-restrictions com.android.chrome {policy}", timeout=30)
     if f"Set {1 if wanted else 0} app restrictions" not in said:
         raise Fail(f"Test DPC didn't take the policy: {said.strip()[-300:]}")
@@ -1451,6 +1464,7 @@ def cmd_lock_extension(name: str, ext: str, url: str | None) -> None:
         raise Fail("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
     with Lock():
         d, user = desktop_user(name)
+        need_extension_chrome(d)
         manage_user(d, user)
         apply_locked(d, user, {**locked_extensions(d, user), ext: url})
         say("Chrome has the policy. Waiting for it to install the extension...")
@@ -1458,7 +1472,8 @@ def cmd_lock_extension(name: str, ext: str, url: str | None) -> None:
         end = time.monotonic() + 60
         while not chrome_has(d, user, ext):
             if time.monotonic() > end:
-                raise Fail("It is locked, but Chrome hasn't installed it after a minute. Check the ID and the update URL; unlock it under Chrome extensions.")
+                raise Fail("It is locked, but Chrome hasn't installed it after a minute. Check the ID and the update URL, and that whoever provides it "
+                           "offers it for Chrome on Android; unlock it under Chrome extensions.")
             time.sleep(1.5)
     say(f"Installed and locked on {name}: {ext}.")
 
@@ -1483,6 +1498,7 @@ def cmd_extension(name: str, ext: str) -> None:
     if not EXTENSION_RE.match(ext):
         raise Fail("That isn't a Chrome Web Store extension ID (32 letters, a to p).")
     d, _ = desktop_user(name)
+    need_extension_chrome(d)
     say(f"Installing extension {ext} on {name}...")
     say(f"{install_from_store(d, ext)} on {name}.")
 
