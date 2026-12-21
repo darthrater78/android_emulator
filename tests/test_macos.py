@@ -1,0 +1,445 @@
+"""The macOS backend without a Mac's services: state files, package choice, updates, snapshots, the network filter."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import plistlib
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+MAC = sys.platform == "darwin"
+
+
+def load(base: Path) -> Any:
+    with mock.patch.dict(os.environ, {"AEMU_BASE": str(base), "AEMU_LOGS": str(base / "logs"), "AEMU_AGENTS": str(base / "la")}):
+        spec = importlib.util.spec_from_file_location("aemu", ROOT / "src/macos/aemu.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+    m.say = lambda msg: None
+    m.agent_state = lambda label: {"loaded": False, "pid": None, "exit": None}
+    return m
+
+
+class Backend(unittest.TestCase):
+    def setUp(self) -> None:
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.base = Path(t.name)
+        self.m = load(self.base)
+        self.dev = {"name": "phone-1", "type": "phone", "slot": 1, "size": 6, "cores": 4}
+
+    def test_damaged_device_list_stops_everything(self) -> None:
+        self.assertEqual(self.m.devices(), [])
+        (self.base / "devices/phone-1").mkdir(parents=True)
+        for bad in ("", "{", "{}", "[1]", '[{"name":"phone-1"}]'):
+            self.m.DEVICES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.m.DEVICES_FILE.write_text(bad, encoding="utf-8")
+            for action in (self.m.devices, self.m.cmd_cleanup):
+                with self.assertRaises(self.m.Fail):
+                    action()
+        self.assertTrue((self.base / "devices/phone-1").exists())
+        self.m.save_devices([self.dev])
+        self.assertEqual(self.m.devices(), [self.dev])
+
+    def index(self, channel: str) -> Path:
+        x = self.base / "i.xml"
+        x.write_text(f'''<r><license id="L">text</license>{"".join(f"""<remotePackage path="p"><revision><major>{v}</major></revision>
+          <uses-license ref="L"/><channelRef ref="{c}"/><archives><archive><complete><url>{v}.zip</url><checksum type="sha1">{"a" * 40}</checksum>
+          </complete></archive></archives></remotePackage>""" for v, c in ((1, "channel-0"), (2, channel)))}</r>''', encoding="utf-8")
+        return x
+
+    def test_beta_packages_only_when_asked(self) -> None:
+        self.assertEqual(self.m.pick_package(self.index("channel-1"), "p")["rev"], (1,))
+        self.assertEqual(self.m.pick_package(self.index("channel-1"), "p", self.m.CHANNELS[self.m.DESKTOP])["rev"], (2,))
+        self.assertEqual(self.m.pick_package(self.index("channel-3"), "p", self.m.CHANNELS[self.m.DESKTOP])["rev"], (1,))
+
+    def test_android_versions_come_from_googles_list(self) -> None:
+        play, play16, desk = self.m.PLAYSTORE, self.m.PLAYSTORE_16K, self.m.DESKTOP
+        packages = [("33", play, 0), ("34", play, 0), ("34-ext8", play, 0), ("36.1", play, 0), ("36.1", play16, 0), ("38", play16, 0),
+                    ("39.0-beta1", play16, 0), ("39", play, 2), ("canary-20261209", play16, 0), ("34", desk, 0), ("37.1", desk, 1), ("38", desk, 2)]
+
+        def index(tag: str, tmp: Path) -> Path:
+            x = self.base / "v.xml"
+            x.write_text("<r>" + "".join(f'<remotePackage path="system-images;android-{v};{t};arm64-v8a"><channelRef ref="channel-{c}"/></remotePackage>'
+                                         for v, t, c in packages) + "</r>", encoding="utf-8")
+            return x
+        with mock.patch.object(self.m, "image_index", index):
+            self.assertEqual(self.m.offered_images("tablet"), [f"38/{play16}", f"36.1/{play}", f"34/{play}"])
+            self.assertEqual(self.m.offered_images("desktop"), [f"37.1/{desk}"])
+            self.assertEqual(self.m.pick_image("phone", None), f"38/{play16}")
+            for bad in ("33", "39", "34;id", "../34", ""):
+                with self.assertRaises(self.m.Fail):
+                    self.m.pick_image("phone", bad)
+
+    def upgradable(self) -> None:
+        self.m.save_devices([self.dev])   # made before devices remembered their image: Android 14
+        for image in (f"34/{self.m.PLAYSTORE}", f"37.2/{self.m.PLAYSTORE}"):
+            img = self.m.SDK / self.m.image_rel(image)
+            img.mkdir(parents=True)
+            (img / "system.img").touch()
+        avd = self.m.avd_dir("phone-1")
+        avd.mkdir(parents=True)
+        (avd / "config.ini").write_text("image.sysdir.1=old\n", encoding="utf-8")
+        (avd / "userdata-qemu.img").write_text("mine", encoding="utf-8")
+
+    @unittest.skipUnless(MAC, "APFS clones")
+    def test_failed_upgrade_goes_back_with_the_data(self) -> None:
+        self.upgradable()
+
+        def spoil(d: dict[str, Any]) -> bool:
+            (self.m.avd_dir("phone-1") / "userdata-qemu.img").write_text("half converted", encoding="utf-8")
+            return False
+        with mock.patch.object(self.m, "pick_image", return_value=f"37.2/{self.m.PLAYSTORE}"), mock.patch.object(self.m, "start") as start, \
+                mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "booted", spoil):
+            with self.assertRaisesRegex(self.m.Fail, "back on Android 14"):
+                self.m.cmd_upgrade("phone-1", None)
+            self.assertEqual(start.call_count, 2)   # the new version, then the old one again
+        self.assertEqual(self.m.image_of(self.m.devices()[0]), f"34/{self.m.PLAYSTORE}")
+        self.assertEqual((self.m.avd_dir("phone-1") / "userdata-qemu.img").read_text(encoding="utf-8"), "mine")
+        self.assertIn("android-34/", (self.m.avd_dir("phone-1") / "config.ini").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(MAC, "APFS clones")
+    def test_upgrade_keeps_data_and_the_old_image_for_its_snapshot(self) -> None:
+        self.upgradable()
+        with mock.patch.object(self.m, "pick_image", return_value=f"37.2/{self.m.PLAYSTORE}"), mock.patch.object(self.m, "start"), \
+                mock.patch.object(self.m, "booted", return_value=True):
+            self.m.cmd_upgrade("phone-1", "37.2")
+            with self.assertRaisesRegex(self.m.Fail, "can't go back"):
+                self.m.cmd_upgrade("phone-1", "37.2")
+        self.assertIn("android-37.2/", (self.m.avd_dir("phone-1") / "config.ini").read_text(encoding="utf-8"))
+        self.assertEqual(self.m.leftovers_json(), [])   # Android 14 is still needed to restore the snapshot
+        snap = self.m.snapshots("phone-1")[0]
+        self.m.cmd_restore("phone-1", snap["name"])
+        self.assertEqual(self.m.image_of(self.m.devices()[0]), f"34/{self.m.PLAYSTORE}")
+        self.assertEqual(len(self.m.leftovers_json()), 1)
+
+    def test_unknown_profile_closes_the_network(self) -> None:
+        self.assertEqual(self.m.profile_of({}), "home")
+        self.assertEqual(self.m.profile_of({"profile": "typo"}), "offline")
+
+    def test_update_refuses_a_bad_checksum(self) -> None:
+        self.m.APP.mkdir(parents=True)
+        (self.m.APP / "updates.py").write_bytes((ROOT / "src/updates.py").read_bytes())
+        self.m.VERSION, self.m.REPO_URL = "2026.01.01", "https://github.com/o/r"
+        rel = {"tag_name": "v2026.02.02", "assets": [{"name": n, "browser_download_url": f"https://github.com/o/r/releases/download/v2026.02.02/{n}"}
+                                                     for n in ("setup-android-emu-macos.sh", "SHA256SUMS.txt")]}
+        script = b"echo hi\n"
+
+        def fetch(url: str, dest: Path, timeout: int = 0) -> None:
+            dest.write_bytes(script if url.endswith(".sh") else f"{digest}  setup-android-emu-macos.sh\n".encode())
+        u = self.m.updates_module()
+        with mock.patch.object(u, "gh_json", return_value=(rel, None)), mock.patch.object(self.m, "fetch", fetch), \
+                mock.patch.object(self.m.subprocess, "Popen") as started:
+            digest = "0" * 64
+            with self.assertRaises(self.m.Fail):
+                self.m.cmd_update_app()
+            started.assert_not_called()
+            self.assertEqual(list(self.base.glob(".update-*")), [])
+            digest = self.m.hashlib.sha256(script).hexdigest()
+            self.m.cmd_update_app()
+            started.assert_called_once()
+            self.assertTrue(started.call_args.kwargs["start_new_session"])
+
+    def test_sdk_update_never_under_a_running_device(self) -> None:
+        self.m.save_devices([self.dev])
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "install_sdk") as install:
+            with self.assertRaises(self.m.Fail):
+                self.m.cmd_update_sdk(False)
+            install.assert_not_called()
+
+    def test_break_glass_repairs_the_manager_and_hides_the_link(self) -> None:
+        calls: list[Any] = []
+        answers = iter([False, False, True])
+        opened: list[str] = []
+
+        def run(cmd: list[str], **kw: Any) -> Any:
+            calls.append(cmd)
+            if cmd[0] == "/usr/bin/open":
+                page = Path(cmd[1])
+                opened.append(page.read_text(encoding="utf-8"))
+                self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+            return subprocess.CompletedProcess(cmd, 0, "tok\n", "")
+        self.m.RUN.mkdir(parents=True)
+        with mock.patch.object(self.m, "run", run), mock.patch.object(self.m, "manager_answers", lambda port: next(answers)), \
+                mock.patch.object(self.m, "load_manager") as load, mock.patch.object(self.m.time, "sleep"):
+            self.assertEqual(self.m.main(["--break-glass"]), 0)
+        load.assert_called_once()
+        self.assertIn("/rescue?token=tok", opened[0])
+        self.assertFalse(any("token=" in x for c in calls for x in c))   # never in a process list
+        self.assertFalse((self.m.RUN / "break-glass.html").exists())
+
+    def test_window_setting(self) -> None:
+        self.m.STATE.mkdir(parents=True)
+        self.assertEqual(self.m.settings()["windows"], "minimized")
+        for mode in ("hidden", "normal", "minimized"):
+            self.assertEqual(self.m.main(["--windows", mode]), 0)
+            self.assertEqual("-no-window" in self.m.emulator_args(self.dev, self.m.settings(), []), mode == "hidden")
+            self.m.RUN.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(self.m.filter_env(self.dev, [])["AEMU_WINDOW"], mode)
+        self.assertEqual(self.m.settings()["tz"], self.m.DEF_TZ)
+
+    def test_address_must_be_this_macs(self) -> None:
+        self.m.STATE.mkdir(parents=True)
+        with mock.patch.object(self.m, "mac_addresses", return_value=["192.0.2.7"]), mock.patch.object(self.m, "make_cert"), \
+                mock.patch.object(self.m, "restart_manager_later") as later:
+            self.assertEqual(self.m.main(["--set-address", "--web-ui-ip", "192.0.2.8"]), 1)
+            later.assert_not_called()
+            self.assertEqual(self.m.settings()["webui_ip"], "127.0.0.1")
+            self.assertEqual(self.m.main(["--set-address", "--web-ui-ip", "192.0.2.7"]), 0)
+            with socket.socket() as taken:
+                taken.bind(("127.0.0.1", 0))
+                taken.listen()
+                self.assertEqual(self.m.main(["--set-address", "--web-ui-ip", "127.0.0.1", "--web-ui-port", str(taken.getsockname()[1])]), 1)
+            later.assert_called_once()
+        self.assertEqual(self.m.settings()["webui_ip"], "192.0.2.7")
+
+    def test_port_is_guarded_before_the_manager_starts(self) -> None:
+        order: list[str] = []
+        with mock.patch.object(self.m, "agent_unload", lambda label: order.append("unload")), \
+                mock.patch.object(self.m, "agent_load", lambda plist, label: order.append(f"load {self.m.PORT_FILE.stat().st_size}")):
+            self.m.load_manager({**self.m.settings(), "webui_port": 9443})
+        self.assertEqual(order, ["unload", "load 9443"])
+
+    def test_no_device_without_the_filter(self) -> None:
+        with mock.patch.object(self.m, "has_image", return_value=True), self.assertRaises(self.m.Fail):
+            self.m.start(self.dev)
+
+    def install(self, *args: str) -> tuple[int, Any, Any]:
+        names = ("install_scrcpy", "keychain_ensure", "make_cert", "install_agents", "cmd_licenses", "install_sdk")
+        with mock.patch.multiple(self.m, needs_password=lambda s: False, mac_addresses=lambda: ["192.0.2.7"], **{n: mock.DEFAULT for n in names}) as did:
+            return self.m.main(["--install", *args]), did["install_sdk"], did["cmd_licenses"]
+
+    @unittest.skipUnless(MAC, "the installer checks for a Mac")
+    def test_installing_over_it_leaves_the_sdk_alone(self) -> None:
+        with mock.patch.object(self.m, "pick_image", return_value=f"37.2/{self.m.PLAYSTORE}"):
+            code, sdk, licenses = self.install()   # nothing there yet
+            self.assertEqual((code, sdk.call_count, licenses.call_count), (0, 1, 1))
+        for tool in ("emulator", "platform-tools"):
+            (self.m.SDK / tool).mkdir(parents=True)
+            (self.m.SDK / tool / ".aemu-revision").write_text("1", encoding="utf-8")
+        img = self.m.SDK / self.m.image_rel(self.m.image_of(self.dev))
+        img.mkdir(parents=True)
+        (img / "system.img").touch()
+        self.m.save_devices([self.dev])
+        code, sdk, licenses = self.install()       # an update, perhaps with the device running and no connection
+        self.assertEqual((code, sdk.call_count, licenses.call_count), (0, 0, 0))
+
+    @unittest.skipUnless(MAC, "the installer checks for a Mac")
+    def test_install_refuses_an_address_that_isnt_this_macs(self) -> None:
+        for ip, code in (("0.0.0.0", 1), ("192.0.2.8", 1)):
+            self.assertEqual(self.install("--web-ui-ip", ip)[0], code, ip)
+        self.assertEqual(self.m.settings()["webui_ip"], "127.0.0.1")
+
+    def test_uninstall_stops_the_manager_first_and_survives_a_damaged_list(self) -> None:
+        base = self.base / "android-emu"
+        m = load(base)
+        m.LOGS = self.base / "l" / "android-emu"
+        for folder in (m.LOGS, m.DEVICE_AGENTS, m.STATE):
+            folder.mkdir(parents=True)
+        m.DEVICES_FILE.write_text("{damaged", encoding="utf-8")
+        (m.DEVICE_AGENTS / "local.android-emu.device.phone-1.plist").touch()
+        order: list[str] = []
+        with mock.patch.object(m, "agent_unload", lambda label, timeout=0: order.append(f"{label.split('emu.')[1]} {base.exists()}")), \
+                mock.patch.object(m, "keychain_delete"), mock.patch.object(m.os, "setsid"):
+            self.assertEqual(m.main(["--uninstall", "--yes"]), 0)
+        self.assertEqual(order, ["device.phone-1 True", "adb True", "autostart True", "manager True"])
+        self.assertFalse(base.exists() or m.LOGS.exists())
+
+    def test_locked_extensions(self) -> None:
+        ext, store = "ddkjiahejlhfcafbddmgiahcphecmpfh", self.m.STORE_UPDATES
+        self.m.STATE.mkdir(parents=True)
+        self.m.save_devices([{**self.dev, "name": "desk", "type": "desktop"}, {**self.dev, "slot": 2}])
+        noted, owner, sent = [""], ["com.afwsamples.testdpc"], []
+
+        def out(d: dict[str, Any], command: str, timeout: int = 20) -> str:
+            sent.append(command)
+            answers = {"am get-current-user": "10", "dpm list-owners": f"User 10: admin={owner[0]}/.X,ProfileOwner", "settings --user 10 get": noted[0],
+                       "dumpsys activity": f"Set {int('Forcelist' in command)} app restrictions for com.android.chrome", "su 0 ls": f"Temp {ext}"}
+            return next((v for k, v in answers.items() if command.startswith(k)), "")
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb_out", out), \
+                mock.patch.object(self.m, "adb_shell", lambda d, command: sent.append(command)), mock.patch.object(self.m, "fetch") as fetch:
+            self.m.cmd_lock_extension("desk", ext, None)
+            self.assertTrue(any(f'\'ExtensionInstallForcelist=["{ext};{store}"]\'' in c for c in sent))
+            for bad in ("http://a.example/x", "https://a.example/x' y", "https://a.example/;x", "file:///x"):
+                with self.assertRaises(self.m.Fail):
+                    self.m.cmd_lock_extension("desk", ext, bad)
+            noted[0] = f"{ext};{store}"
+            sent.clear()
+            self.m.cmd_unlock_extension("desk", ext)
+            self.assertIn("settings --user 10 delete secure aemu_locked_extensions", sent)
+            with self.assertRaises(self.m.Fail):
+                self.m.cmd_lock_extension("phone-1", ext, None)
+            owner[0] = "com.other.dpc"   # another manager is left alone
+            with self.assertRaisesRegex(self.m.Fail, "com.other.dpc"):
+                self.m.cmd_lock_extension("desk", ext, None)
+            fetch.assert_not_called()
+
+    def test_rotate_goes_a_quarter_and_then_all_the_way_back(self) -> None:
+        self.m.save_devices([self.dev, {**self.dev, "name": "desk", "type": "desktop", "slot": 2}])
+        for now, turns in (("ROTATION_0", 1), ("ROTATION_90", 3), ("ROTATION_270", 3)):
+            with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb_out", return_value=f"mCurrentRotation={now}"), \
+                    mock.patch.object(self.m, "adb", return_value=subprocess.CompletedProcess([], 0, "OK", "")) as adb:
+                self.m.cmd_rotate("phone-1")
+                self.assertEqual(adb.call_count, turns, now)
+                with self.assertRaises(self.m.Fail):
+                    self.m.cmd_rotate("desk")
+
+    def test_devices_start_by_themselves_only_if_asked(self) -> None:
+        other = {**self.dev, "name": "phone-2", "slot": 2}
+        self.m.save_devices([self.dev, other])
+        self.m.device_agent(self.dev)
+        agent = plistlib.loads(self.m.device_plist("phone-1").read_bytes())
+        self.assertIs(agent["KeepAlive"], False)                                    # a crash doesn't restart it
+        self.assertNotEqual(self.m.device_plist("phone-1").parent, self.m.AGENTS)   # and login doesn't start it
+        started: list[Any] = []
+        with mock.patch.object(self.m, "dhcp_dns", return_value=["192.0.2.1"]), \
+                mock.patch.object(self.m, "cmd_service", lambda verb, name: started.append((verb, name))):
+            self.m.cmd_autostart_run()
+            self.assertEqual(started, [])
+            self.m.cmd_autostart("phone-2", True)
+            self.assertEqual(plistlib.loads(self.m.autostart_plist().read_bytes())["ProgramArguments"][1:], ["--autostart-run"])
+            self.assertEqual(started, [])                                           # not now, at the next login
+            self.m.cmd_autostart_run()
+        self.assertEqual(started, [("start", "phone-2")])
+        self.m.cmd_autostart("phone-2", False)
+        self.assertFalse(self.m.autostart_plist().exists())
+
+    def test_listing_versions_never_adds_a_device(self) -> None:
+        with mock.patch.object(self.m, "cmd_versions") as versions, mock.patch.object(self.m, "cmd_add") as add:
+            self.assertEqual(self.m.main(["--android-versions", "--device", "phone"]), 0)
+        versions.assert_called_once_with("phone", False)
+        add.assert_not_called()
+
+    def test_keyboard_scripts_take_voice_typing_along(self) -> None:
+        for script, verb in ((self.m.KEYBOARD_HIDE, "disable-user"), (self.m.KEYBOARD_SHOW, "enable")):
+            subprocess.run(["/bin/sh", "-n"], input=script, text=True, check=True)
+            self.assertIn(f"pm {verb} --user $U com.google.android.tts", script)
+            self.assertIn("${MAIN%%/*}", script)
+
+    def test_page_knows_keyboard_and_animations(self) -> None:
+        self.m.RUN.mkdir(parents=True)
+        self.m.save_devices([self.dev])
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb_shell"):
+            self.m.cmd_keyboard("phone-1", False)
+            self.m.cmd_animations("phone-1", False)
+            shown = self.m.device_json(self.m.devices()[0])
+            self.assertTrue(shown["keyboard_hidden"] and shown["animations_off"])
+            self.m.cmd_keyboard("phone-1", True)
+            self.assertFalse(self.m.device_json(self.m.devices()[0])["keyboard_hidden"])
+
+    def test_keyboard_is_off_at_every_start(self) -> None:
+        self.m.RUN.mkdir(parents=True)
+        self.m.save_devices([self.dev])
+        self.assertTrue(self.m.device_json(self.dev)["keyboard_hidden"])   # also for devices never asked
+        sent: list[str] = []
+        boots = iter(["", "1", "1"])
+        mains = iter(["null", "a.b/.C"])   # the first try comes before Android has chosen a keyboard
+
+        def adb_out(d: dict[str, Any], command: str, timeout: int = 20) -> str:
+            sent.append(command)
+            return next(boots) if "boot_completed" in command else next(mains) if "get secure aemu_keyboard_main" in command and command != self.m.KEYBOARD_HIDE else ""
+        stop = mock.Mock(wait=lambda seconds: False)
+        with mock.patch.object(self.m, "adb_out", adb_out):
+            self.m.hide_keyboard(self.dev, stop)
+            self.assertEqual(sent.count(self.m.KEYBOARD_HIDE), 2)
+            sent.clear()
+            self.m.keyboard_mark("phone-1").touch()   # turned on while it was starting
+            self.m.hide_keyboard(self.dev, stop)
+        self.assertEqual(sent, [])
+
+    def test_old_log_is_put_aside(self) -> None:
+        log = self.base / "x.log"
+        self.m.trim_log(log)
+        log.write_bytes(b"x" * 6_000_000)
+        self.m.trim_log(log)
+        self.assertFalse(log.exists())
+        self.assertTrue((self.base / "x.old.log").exists())
+
+    @unittest.skipUnless(MAC, "APFS clones")
+    def test_snapshot_restore_clone_are_independent(self) -> None:
+        (self.m.SDK / self.m.image_rel(self.m.image_of(self.dev))).mkdir(parents=True)
+        (self.m.SDK / self.m.image_rel(self.m.image_of(self.dev)) / "system.img").touch()
+        self.m.save_devices([self.dev])
+        avd = self.m.avd_dir("phone-1")
+        avd.mkdir(parents=True)
+        (avd / "config.ini").write_text("AvdId=phone-1\n", encoding="utf-8")
+        data = avd / "data"
+        data.write_text("one", encoding="utf-8")
+        (avd / "multiinstance.lock").touch()
+        self.m.cmd_snapshot("phone-1", "s")
+        data.write_text("two", encoding="utf-8")
+        with mock.patch.object(self.m, "start"):
+            self.m.cmd_clone("phone-1", "copy")
+        data.write_text("three", encoding="utf-8")
+        self.assertEqual((self.m.avd_dir("copy") / "data").read_text(encoding="utf-8"), "two")
+        self.assertIn("AvdId=copy", (self.m.avd_dir("copy") / "config.ini").read_text(encoding="utf-8"))
+        self.assertFalse((self.m.avd_dir("copy") / "multiinstance.lock").exists())
+        self.m.cmd_restore("phone-1", "s")
+        self.assertEqual(data.read_text(encoding="utf-8"), "one")
+        self.assertEqual([d["slot"] for d in self.m.devices()], [1, 2])
+        with self.assertRaises(self.m.Fail):
+            self.m.cmd_restore("phone-1", "../x")
+
+
+PROBE = """
+import errno, json, socket, sys
+out = {}
+for ip, port, kind in json.loads(sys.argv[1]):
+    s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        s.sendto(b"x", (ip, port)) if kind == "udp" else s.connect((ip, port))
+        out[f"{ip}:{port}/{kind}"] = True
+    except OSError as e:
+        out[f"{ip}:{port}/{kind}"] = e.errno != errno.ENETUNREACH
+print(json.dumps(out))
+"""
+
+
+@unittest.skipUnless(MAC and (ROOT / "build/netfilter.dylib").exists(), "needs a Mac and tools/build.sh")
+class NetFilter(unittest.TestCase):
+    CASES = [("10.0.0.5", 22, "tcp"), ("172.31.1.1", 80, "tcp"), ("172.32.1.1", 443, "tcp"), ("192.168.9.9", 53, "udp"), ("192.168.1.1", 53, "udp"),
+             ("192.168.9.9", 80, "tcp"), ("100.64.0.1", 80, "tcp"), ("127.0.0.1", 9, "udp"), ("192.0.2.1", 443, "tcp"), ("192.0.2.1", 8080, "tcp"),
+             ("127.0.0.1", 9443, "tcp"), ("127.0.0.2", 9443, "tcp"), ("0.0.0.0", 9443, "tcp"), ("::1", 9443, "tcp"), ("::ffff:127.0.0.1", 9443, "tcp"),
+             ("127.0.0.1", 9444, "udp"), ("192.0.2.1", 443, "udp"), ("::ffff:10.0.0.5", 22, "tcp"), ("fd00::1", 80, "tcp")]
+    PUBLIC = {"172.32.1.1:443/tcp", "192.0.2.1:443/tcp"}
+    LOCAL = {"127.0.0.1:9/udp", "127.0.0.1:9444/udp"}   # but never the manager's port, 9443 here
+    ALLOWED = {1: PUBLIC | LOCAL | {"192.168.9.9:53/udp", "192.0.2.1:8080/tcp", "192.0.2.1:443/udp"},
+               2: PUBLIC | LOCAL | {"192.168.9.9:53/udp"}, 3: LOCAL}
+
+    def skipTest(self, reason: str) -> None:   # noqa: N802  (unittest's own name)
+        if os.environ.get("AEMU_REQUIRE_FILTER_TEST"):
+            self.fail(f"must run here, but: {reason}")
+        super().skipTest(reason)
+
+    def test_profiles(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("192.0.2.1", 443))
+            except OSError:
+                self.skipTest("no network")
+        python = Path.home() / "Library/Application Support/android-emu/python/bin/python3"
+        if not python.exists():   # Apple's own python3 is protected: macOS strips DYLD_* from it
+            self.skipTest("needs the app's private Python")
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "port").write_bytes(b"x" * 9443)
+            for number, allowed in {**self.ALLOWED, 0: None}.items():
+                (Path(t) / "p").write_bytes(b"x" * number)
+                env = {"DYLD_INSERT_LIBRARIES": str(ROOT / "build/netfilter.dylib"), "AEMU_PROFILE_FILE": f"{t}/p", "AEMU_PORT_FILE": f"{t}/port", "AEMU_ALLOW_DNS": "192.168.9.9"}
+                got = json.loads(subprocess.run([str(python), "-I", "-c", PROBE, json.dumps(self.CASES)], env=env, capture_output=True, text=True, check=True).stdout)
+                if allowed is None:   # Home LAN: everything but the manager's port on this Mac
+                    self.assertEqual({k for k, ok in got.items() if not ok} & {k for k in got if ":9443/" in k or k in self.LOCAL}, {k for k in got if ":9443/" in k})
+                    continue
+                self.assertEqual({k for k, ok in got.items() if ok}, allowed, f"profile {number}")
+
+
+if __name__ == "__main__":
+    unittest.main()
