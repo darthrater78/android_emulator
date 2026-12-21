@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Android emulators</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/viewer.js" defer></script>
+<script src="/common.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <nav class="rail" aria-label="Devices">
+    <div class="rail-head"><h1>My devices</h1></div>
+    <ul class="device-list" id="devices"></ul>
+    <button class="btn btn-primary add" id="btn-add" type="button" disabled>Add a device</button>
+    <div class="rail-foot">
+      <div class="host small muted" id="host"></div>
+      <div class="rail-links">
+        <button class="btn btn-quiet" id="btn-updates" type="button">Updates</button>
+        <button class="btn btn-quiet" id="btn-settings" type="button">Settings</button>
+        <button class="btn btn-quiet" id="btn-account" type="button">Account</button>
+        <form method="post" action="/logout"><button class="btn btn-quiet" type="submit">Sign out</button></form>
+      </div>
+      <div class="small muted" id="links"></div>
+    </div>
+  </nav>
+  <main class="main">
+    <p class="banner" id="offline" role="alert" hidden></p>
+    <div class="banner row" id="notice" role="status" hidden></div>
+    <div class="job-banner" id="job-banner" role="status" aria-live="polite" hidden></div>
+    <div class="device-view" id="device-view"></div>
+  </main>
+</div>
+<dialog id="dlg" aria-labelledby="dlg-title"></dialog>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

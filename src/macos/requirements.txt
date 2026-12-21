@@ -1,0 +1,9 @@
+# The web manager's one third-party dependency on macOS (2FA secret encryption and the
+# self-signed certificate), for the private CPython 3.13 on Apple silicon. Installed
+# with pip --require-hashes --only-binary=:all: --no-deps, so only these exact wheels load.
+cryptography==51.0.1 \
+    --hash=sha256:bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2
+cffi==2.1.1 \
+    --hash=sha256:19ee6127ee34de7d83ce3d371ebc5ed91addbdcc39f9ab15ce4eb35a4e534971
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

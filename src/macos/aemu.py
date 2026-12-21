@@ -1,0 +1,2091 @@
+#!/usr/bin/env python3
+"""android-emu for macOS (Apple Silicon): the per-user backend of the web manager.
+
+src/webui/server.py calls it for every change. Everything lives in the
+user's own Library: no admin rights, no sudo, no Java.
+
+  ~/Library/Application Support/android-emu/   SDK, devices, manager, state
+  ~/Library/Logs/android-emu/                  one log per device + manager + adb
+  ~/Library/LaunchAgents/local.android-emu.*   manager and adb server (start at login)
+
+Devices run as LaunchAgents too, but their plists stay in the app folder so they
+start only when asked. Each shows the normal emulator window on the Mac, and the
+web manager's Video view reaches it through the private adb server.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Iterator
+
+VERSION = "@@VERSION@@"
+REPO_URL = "@@REPO_URL@@"
+
+HOME = Path.home()
+BASE = Path(os.environ.get("AEMU_BASE", str(HOME / "Library/Application Support/android-emu")))
+LOGS = Path(os.environ.get("AEMU_LOGS", str(HOME / "Library/Logs/android-emu")))
+AGENTS = Path(os.environ.get("AEMU_AGENTS", str(HOME / "Library/LaunchAgents")))
+APP = BASE / "app"
+WEB_UI = APP / "web-ui"
+BIN = BASE / "bin" / "aemu"
+PYTHON = BASE / "python" / "bin" / "python3"
+SDK = BASE / "sdk"
+DEVICES = BASE / "devices"
+SNAPSHOTS = BASE / "snapshots"
+NETFILTER = APP / "netfilter.dylib"
+ANDROID_HOME_DIR = BASE / "home"
+STATE = BASE / "state"
+RUN = BASE / "run"
+DEVICE_AGENTS = BASE / "agents"
+TLS = BASE / "tls"
+WEB_STATE = STATE / "web"
+DEVICES_FILE = STATE / "devices.json"
+SETTINGS_FILE = STATE / "settings.json"
+LOCK_FILE = STATE / "lock"
+ADB_SOCK = RUN / "adb.sock"
+PORT_FILE = RUN / "manager.port"   # its size is the manager's port, which the filter keeps Android away from
+
+LABEL = "local.android-emu"
+KEYCHAIN_SERVICE = "android-emu-web-ui-key"
+LAUNCHCTL = "/bin/launchctl"
+SECURITY = "/usr/bin/security"
+CURL = "/usr/bin/curl"
+UNZIP = "/usr/bin/unzip"
+
+DEF_TZ = "America/New_York"
+DEF_WEBUI_IP = "127.0.0.1"
+DEF_WEBUI_PORT = 8443
+WINDOWS = ("minimized", "hidden", "normal")   # a device's window on this Mac: in the Dock, none at all, or open
+DEFAULT_SIZE = 6
+DEFAULT_CORES = 4
+MAX_SLOTS = 16
+# Consoles at 5600.. stay outside the 5554-5585 range that Android Studio's own adb
+# server scans, so this install and a normal Android Studio setup never see each other.
+CONSOLE_BASE = 5600
+
+REPO_BASE = "https://dl.google.com/android/repository/"
+REPO_XML = REPO_BASE + "repository2-3.xml"
+SYSIMG_BASE = REPO_BASE + "sys-img/"          # + TAG/sys-img2-3.xml
+PLAYSTORE, PLAYSTORE_16K, DESKTOP = "google_apis_playstore", "google_apis_playstore_ps16k", "android-desktop"
+TAG_DISPLAY = {PLAYSTORE: "Google Play", PLAYSTORE_16K: "Google Play", DESKTOP: "Desktop"}
+# Phones and tablets come from Google's stable channel. Desktop images with the Play Store and a Chrome that runs
+# extensions start at 37.1 and are only in beta so far.
+OLDEST = {PLAYSTORE: (34,), PLAYSTORE_16K: (34,), DESKTOP: (37, 1)}
+CHANNELS = {PLAYSTORE: ("channel-0",), PLAYSTORE_16K: ("channel-0",), DESKTOP: ("channel-0", "channel-1")}
+# Devices made before each one remembered its own image.
+FIRST_IMAGE = {"phone": f"34/{PLAYSTORE}", "tablet": f"34/{PLAYSTORE}", "desktop": f"37.1/{DESKTOP}"}
+SCRCPY_VER = "3.3.3"
+SCRCPY_SHA256 = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0"
+SCRCPY_URL = f"https://github.com/Genymobile/scrcpy/releases/download/v{SCRCPY_VER}/scrcpy-server-v{SCRCPY_VER}"
+
+# Google's sample device-policy app. Inside a desktop device it may give Chrome policies, which is what locks an extension.
+DPC_VER, DPC_PKG = "9.0.12", "com.afwsamples.testdpc"
+DPC_SHA256 = "aad38c1f608b1c7289405c4e866977f5d231502643ce2e2401a7c305808f9c00"
+DPC_URL = f"https://github.com/googlesamples/android-testdpc/releases/download/v{DPC_VER}/TestDPC_{DPC_VER}.apk"
+STORE_UPDATES = "https://clients2.google.com/service/update2/crx"
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}\Z")
+TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}\Z")
+IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\Z")
+SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})\Z")
+USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
+EXTENSION_RE = re.compile(r"^[a-p]{32}\Z")   # a Chrome Web Store ID
+UPDATE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?/[A-Za-z0-9._~/?=&%+-]{0,300}\Z")   # no quotes, spaces or ";"
+IMAGE_RE = re.compile(rf"^(\d{{2,3}}(?:\.\d{{1,2}})?)/({PLAYSTORE}|{PLAYSTORE_16K}|{DESKTOP})\Z")   # "37.2/google_apis_playstore"
+VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")
+HEX_RE = re.compile(r"^[0-9a-f]{40}\Z|^[0-9a-f]{64}\Z")
+
+# By default all emulators share one netsimd process for Wi-Fi, and it dies with the device that started it, cutting
+# off the others. Without this feature each emulator runs its own Wi-Fi.
+OWN_WIFI = "-WiFiPacketStream"
+
+# From API 37 the emulator draws through ANGLE by default, which leaves magenta blocks in Chrome; the Mac's own OpenGL
+# doesn't (emulator 37.3.10, Apple M6).
+GPU_FROM_37 = ["-gpu", "host", "-feature", f"-GuestAngle,-Vulkan,{OWN_WIFI}"]
+GPU_BEFORE = ["-gpu", "auto", "-feature", OWN_WIFI]
+
+# What Android can reach, enforced by src/macos/netfilter.c. The order matters: the filter knows them by number.
+NET_PROFILES = ("home", "outside", "restricted", "offline")
+NO_FILTER = "The network filter isn't in this build: it has to be built on a Mac."
+
+# Hardware per type: pixel_8 / pixel_tablet screens, RAM in MB. "desktop" is Google's
+# desktop Android (shelf, resizable windows, Play Store, Chrome with extensions), its closest image to a Chromebook.
+PROFILES: dict[str, dict[str, Any]] = {
+    "phone": {"device": "pixel_8", "width": 1080, "height": 2400, "density": 420, "ram": 3072, "orientation": "portrait"},
+    "tablet": {"device": "pixel_tablet", "width": 2560, "height": 1600, "density": 320, "ram": 4096, "orientation": "landscape"},
+    "desktop": {"device": "desktop_large", "width": 1920, "height": 1080, "density": 160, "ram": 4096, "orientation": "landscape"},
+}
+
+class Fail(Exception):
+    """A user-facing error: printed without a traceback, exit 1."""
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------- small helpers
+def run(cmd: list[str], timeout: int = 60, check: bool = False, **kw: Any) -> subprocess.CompletedProcess[str]:
+    p = subprocess.run(cmd, stdin=kw.pop("stdin", subprocess.DEVNULL), capture_output=True, text=True,
+                       timeout=timeout, errors="replace", **kw)
+    if check and p.returncode != 0:
+        raise Fail(f"{Path(cmd[0]).name} failed: {(p.stderr or p.stdout).strip()[:400]}")
+    return p
+
+
+def read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Atomic, private write (0600)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def valid_device(d: Any) -> bool:
+    return (isinstance(d, dict) and bool(NAME_RE.match(str(d.get("name", "")))) and d.get("type") in PROFILES
+            and bool(IMAGE_RE.match(str(d.get("image", FIRST_IMAGE[d["type"]]))))
+            and isinstance(d.get("slot"), int) and isinstance(d.get("size"), int))
+
+
+def devices() -> list[dict[str, Any]]:
+    """The device list. A damaged file stops everything: read as "no devices", Clean up would offer to delete them all."""
+    if not DEVICES_FILE.exists():
+        return []
+    data = read_json(DEVICES_FILE, None)
+    if not isinstance(data, list) or not all(map(valid_device, data)):
+        raise Fail(f"The device list is damaged, so nothing was changed: {DEVICES_FILE}")
+    return data
+
+
+def save_devices(devs: list[dict[str, Any]]) -> None:
+    write_json(DEVICES_FILE, sorted(devs, key=lambda d: d["slot"]))
+
+
+def settings() -> dict[str, Any]:
+    s = read_json(SETTINGS_FILE, {})
+    s = s if isinstance(s, dict) else {}
+    s.setdefault("tz", DEF_TZ)
+    s.setdefault("webui_ip", DEF_WEBUI_IP)
+    s.setdefault("webui_port", DEF_WEBUI_PORT)
+    if s.get("windows") not in WINDOWS:
+        s["windows"] = WINDOWS[0]
+    return s
+
+
+def find_device(name: str) -> dict[str, Any]:
+    if not NAME_RE.match(name or ""):
+        raise Fail("Names are lowercase letters, digits and dashes (up to 31).")
+    for d in devices():
+        if d["name"] == name:
+            return d
+    raise Fail(f"No device named {name}.")
+
+
+def console_port(slot: int) -> int:
+    return CONSOLE_BASE + 2 * (slot - 1)
+
+
+def serial_of(d: dict[str, Any]) -> str:
+    return f"emulator-{console_port(d['slot'])}"
+
+
+# An image is written "API/TAG", as in Google's index: "37.2/google_apis_playstore".
+def image_of(d: dict[str, Any]) -> str:
+    return str(d.get("image") or FIRST_IMAGE[d["type"]])
+
+
+def api_of(image: str) -> tuple[int, ...]:
+    return tuple(map(int, image.split("/")[0].split(".")))
+
+
+def android_name(image: str) -> str:
+    """"Android 17 (API 37.2)": since API 31 the Android version is the API level minus 20."""
+    return f"Android {api_of(image)[0] - 20} (API {image.split('/')[0]})"
+
+
+def image_rel(image: str) -> str:
+    api, tag = image.split("/")
+    return f"system-images/android-{api}/{tag}/arm64-v8a"
+
+
+def has_image(image: str) -> bool:
+    return (SDK / image_rel(image) / "system.img").exists()
+
+
+def installed_images() -> list[str]:
+    found = [f"{p.parts[-4].removeprefix('android-')}/{p.parts[-3]}" for p in SDK.glob("system-images/*/*/arm64-v8a/system.img")]
+    return sorted((i for i in found if IMAGE_RE.match(i)), key=api_of)
+
+
+def images_in_use() -> set[str]:
+    """What devices and their snapshots need."""
+    return {image_of(d) for d in devices()} | {s["image"] for d in devices() for s in snapshots(d["name"])}
+
+
+def android_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(ANDROID_HOME=str(SDK), ANDROID_SDK_ROOT=str(SDK), ANDROID_USER_HOME=str(ANDROID_HOME_DIR / ".android"),
+               HOME=str(ANDROID_HOME_DIR), ADB_SERVER_SOCKET=f"localfilesystem:{ADB_SOCK}")
+    return env
+
+
+def adb(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return run([str(SDK / "platform-tools/adb")] + args, timeout=timeout, env=android_env())
+
+
+class Lock:
+    """The install-wide lock every changing command holds (the page shows it as busy)."""
+
+    def __enter__(self) -> "Lock":
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK_FILE, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.f.close()
+            raise Fail("Another change is running. Try again when it's done.")
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def is_busy() -> bool:
+    if not LOCK_FILE.exists():
+        return False
+    with open(LOCK_FILE, "a+", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return False
+
+
+# ---------------------------------------------------------------- launchd
+def domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def agent_state(label: str) -> dict[str, Any]:
+    """{'loaded', 'pid', 'exit'} from launchctl print; not loaded if launchctl is missing."""
+    if not Path(LAUNCHCTL).exists():
+        return {"loaded": False, "pid": None, "exit": None}
+    p = run([LAUNCHCTL, "print", f"{domain()}/{label}"], timeout=10)
+    if p.returncode != 0:
+        return {"loaded": False, "pid": None, "exit": None}
+    pid = re.search(r"^\s*pid = (\d+)", p.stdout, re.M)
+    code = re.search(r"^\s*last exit code = (-?\d+)", p.stdout, re.M)
+    return {"loaded": True, "pid": int(pid.group(1)) if pid else None, "exit": int(code.group(1)) if code else None}
+
+
+def trim_log(log: Path) -> None:
+    """Before an agent starts: keeps one older copy once its log passes 5 MB (launchd never rotates it)."""
+    try:
+        if log.stat().st_size > 5 * 1024 * 1024:
+            os.replace(log, log.with_suffix(".old.log"))
+    except FileNotFoundError:
+        pass
+
+
+def agent_load(plist: Path, label: str) -> None:
+    if agent_state(label)["loaded"]:
+        run([LAUNCHCTL, "kickstart", f"{domain()}/{label}"], timeout=30, check=True)
+        return
+    run([LAUNCHCTL, "bootstrap", domain(), str(plist)], timeout=30, check=True)
+
+
+def agent_unload(label: str, timeout: int = 90) -> None:
+    if not agent_state(label)["loaded"]:
+        return
+    run([LAUNCHCTL, "bootout", f"{domain()}/{label}"], timeout=timeout)
+    end = time.monotonic() + timeout   # bootout can return before the job is gone; loading it again then fails
+    while agent_state(label)["loaded"]:
+        if time.monotonic() > end:
+            raise Fail(f"{label} didn't stop in time.")
+        time.sleep(0.2)
+
+
+def write_plist(path: Path, label: str, args: list[str], log: Path, keep_alive: Any, env: dict[str, str] | None = None,
+                at_load: bool = True, exit_timeout: int = 20) -> None:
+    data: dict[str, Any] = {
+        "Label": label, "ProgramArguments": args, "RunAtLoad": at_load, "KeepAlive": keep_alive,
+        "StandardOutPath": str(log), "StandardErrorPath": str(log), "ProcessType": "Interactive",
+        "ExitTimeOut": exit_timeout, "WorkingDirectory": str(BASE), "Umask": 0o077,
+    }
+    if env:
+        data["EnvironmentVariables"] = env
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        plistlib.dump(data, f)
+    path.chmod(0o600)
+
+
+def device_label(name: str) -> str:
+    return f"{LABEL}.device.{name}"
+
+
+def device_plist(name: str) -> Path:
+    return DEVICE_AGENTS / f"{device_label(name)}.plist"
+
+
+def device_state(d: dict[str, Any]) -> str:
+    st = agent_state(device_label(d["name"]))
+    if not st["loaded"]:
+        return "inactive"
+    if st["pid"]:
+        return "active" if (RUN / f"{d['name']}.json").exists() else "activating"
+    return "failed" if st["exit"] not in (None, 0) else "inactive"
+
+
+# ---------------------------------------------------------------- downloads and the SDK
+def fetch(url: str, dest: Path, timeout: int = 1800) -> None:
+    """HTTPS only, TLS 1.2+, through macOS curl so the Mac's own trust store (and any company CA) applies."""
+    if not url.startswith("https://"):
+        raise Fail(f"Refusing a non-HTTPS download: {url}")
+    p = run([CURL, "-fsSL", "--proto", "=https", "--tlsv1.2", "--max-time", str(timeout), "-o", str(dest), url],
+            timeout=timeout + 30)
+    if p.returncode != 0:
+        raise Fail(f"Download failed ({url}): {p.stderr.strip()[:300]}")
+
+
+def file_digest(path: Path, algo: str) -> str:
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify(path: Path, algo: str, expected: str) -> None:
+    got = file_digest(path, algo)
+    if not HEX_RE.match(expected) or got != expected:
+        path.unlink(missing_ok=True)
+        raise Fail(f"{path.name}: {algo} checksum mismatch (expected {expected}, got {got}); refusing to install.")
+
+
+def _tag(e: ET.Element) -> str:
+    return e.tag.rsplit("}", 1)[-1]
+
+
+def _child(e: ET.Element, name: str) -> ET.Element | None:
+    return next((c for c in e if _tag(c) == name), None)
+
+
+def _revision(pkg: ET.Element) -> tuple[int, ...]:
+    rev = _child(pkg, "revision")
+    if rev is None:
+        return (0,)
+    return tuple(int(c.text or 0) for c in rev if (c.text or "").isdigit())
+
+
+def _archive_for_mac(pkg: ET.Element) -> tuple[str, str, str] | None:
+    """(url, algo, checksum) of the archive that runs on macOS arm64, if any."""
+    archives = _child(pkg, "archives")
+    for a in (archives if archives is not None else []):
+        host, arch = _child(a, "host-os"), _child(a, "host-arch")
+        if host is not None and host.text != "macosx":
+            continue
+        if arch is not None and arch.text not in ("aarch64", "arm64"):
+            continue
+        done = _child(a, "complete")
+        url = _child(done, "url") if done is not None else None
+        csum = _child(done, "checksum") if done is not None else None
+        if url is not None and csum is not None and url.text and csum.text:
+            algo = (csum.attrib.get("type") or "sha1").lower()
+            if algo in ("sha1", "sha256"):
+                return url.text.strip(), algo, csum.text.strip().lower()
+    return None
+
+
+def parse_index(xml_path: Path) -> ET.Element:
+    # Google's index over TLS; ElementTree never fetches external entities and Python 3.13's expat
+    # refuses entity-expansion bombs. The size cap bounds the rest (the real files are under 1 MB).
+    if xml_path.stat().st_size > 20_000_000:
+        raise Fail(f"{xml_path.name} is unexpectedly large; refusing to parse it.")
+    return ET.parse(xml_path).getroot()  # nosec B314
+
+
+def pick_package(xml_path: Path, path: str, channels: tuple[str, ...] = ("channel-0",)) -> dict[str, Any]:
+    """The newest macOS arm64 build of an SDK package from the given channels (stable only by default), with its license."""
+    root = parse_index(xml_path)
+    licenses = {lic.attrib.get("id"): (lic.text or "") for lic in root if _tag(lic) == "license"}
+    best: dict[str, Any] | None = None
+    for pkg in root:
+        if _tag(pkg) != "remotePackage" or pkg.attrib.get("path") != path:
+            continue
+        ch = _child(pkg, "channelRef")
+        if ch is not None and ch.attrib.get("ref") not in channels:
+            continue
+        arch = _archive_for_mac(pkg)
+        if arch is None:
+            continue
+        lic = _child(pkg, "uses-license")
+        lic_id = lic.attrib.get("ref", "") if lic is not None else ""
+        cand = {"path": path, "rev": _revision(pkg), "url": arch[0], "algo": arch[1], "sum": arch[2],
+                "license_id": lic_id, "license": licenses.get(lic_id, "")}
+        if best is None or cand["rev"] > best["rev"]:
+            best = cand
+    if best is None:
+        raise Fail(f"Google's repository has no usable macOS arm64 build of {path}.")
+    return best
+
+
+def license_hash(text: str) -> str:
+    # sdkmanager's format for an accepted license (an id, not a security check).
+    return hashlib.sha1(text.strip().encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def license_accepted(lic_id: str, text: str) -> bool:
+    f = SDK / "licenses" / lic_id
+    try:
+        return license_hash(text) in f.read_text(encoding="utf-8").split()
+    except OSError:
+        return False
+
+
+def accept_licenses(pkgs: list[dict[str, Any]], assume_yes: bool) -> None:
+    """Shows each license not yet accepted and records the answer the way sdkmanager does."""
+    for lic_id, text in {p["license_id"]: p["license"] for p in pkgs if p["license_id"]}.items():
+        if license_accepted(lic_id, text):
+            continue
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                raise Fail(f"Google's license '{lic_id}' has to be accepted first. On the Mac, run this in Terminal, then try again:\n"
+                           '  "$HOME/Library/Application Support/android-emu/bin/aemu" --licenses')
+            print(f"\n---- {lic_id} ----\n{text.strip()}\n")
+            if input(f"Accept '{lic_id}'? Type yes: ").strip().lower() != "yes":
+                raise Fail("License not accepted; nothing was installed.")
+        f = SDK / "licenses" / lic_id
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"\n{license_hash(text)}", encoding="utf-8")
+
+
+def install_zip(pkg: dict[str, Any], base_url: str, dest: Path) -> None:
+    """Downloads, verifies and unpacks one SDK package into dest (replacing it)."""
+    url = pkg["url"] if pkg["url"].startswith("https://") else base_url + pkg["url"]
+    if "/" in pkg["url"] and not pkg["url"].startswith("https://dl.google.com/"):
+        raise Fail(f"Unexpected download location for {pkg['path']}: {pkg['url']}")
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        z = Path(tmp) / "pkg.zip"
+        say(f"Downloading {pkg['path']} ({'.'.join(map(str, pkg['rev']))})...")
+        fetch(url, z)
+        verify(z, pkg["algo"], pkg["sum"])
+        out = Path(tmp) / "x"
+        # macOS unzip keeps the executable bits and symlinks the emulator needs, and skips ../ paths.
+        run([UNZIP, "-q", str(z), "-d", str(out)], timeout=1800, check=True)
+        tops = [p for p in out.iterdir() if not p.name.startswith(".")]
+        if len(tops) != 1 or not tops[0].is_dir():
+            raise Fail(f"{pkg['path']}: unexpected archive layout.")
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tops[0]), str(dest))
+
+
+def wanted_packages(images: list[str], tmp: Path) -> list[tuple[dict[str, Any], str, Path]]:
+    """(package, download base, where it goes) for the newest emulator, platform-tools and builds of these images."""
+    repo = tmp / "repo.xml"
+    fetch(REPO_XML, repo, timeout=300)
+    return [(pick_package(repo, "emulator"), REPO_BASE, SDK / "emulator"),
+            (pick_package(repo, "platform-tools"), REPO_BASE, SDK / "platform-tools"),
+            *(image_package(image, tmp) for image in images)]
+
+
+def install_sdk(images: list[str], assume_yes: bool) -> None:
+    """Installs or updates the emulator, platform-tools and these system images."""
+    SDK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        todo = [w for w in wanted_packages(images, Path(tmp)) if not sdk_package_current(w[0], w[2])]
+        accept_licenses([w[0] for w in todo], assume_yes)
+        for w in todo:
+            install_package(*w)
+
+
+def index_base(tag: str) -> str:
+    return f"{SYSIMG_BASE}{PLAYSTORE if tag == PLAYSTORE_16K else tag}/"   # both Play Store builds are in one index
+
+
+def image_index(tag: str, tmp: Path) -> Path:
+    xml = tmp / f"{index_base(tag).split('/')[-2]}.xml"
+    if not xml.exists():
+        fetch(index_base(tag) + "sys-img2-3.xml", xml, timeout=300)
+    return xml
+
+
+def image_package(image: str, tmp: Path) -> tuple[dict[str, Any], str, Path]:
+    api, tag = image.split("/")
+    pkg = pick_package(image_index(tag, tmp), f"system-images;android-{api};{tag};arm64-v8a", CHANNELS[tag])
+    return pkg, index_base(tag), SDK / image_rel(image)
+
+
+def offered_images(kind: str) -> list[str]:
+    """Every Android version Google offers for this type now, newest first. New ones show up by themselves."""
+    best: dict[tuple[int, ...], str] = {}
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        for tag in ((DESKTOP,) if kind == "desktop" else (PLAYSTORE, PLAYSTORE_16K)):   # the usual build first
+            root = parse_index(image_index(tag, Path(tmp)))
+            for pkg in root:
+                m = re.fullmatch(rf"system-images;android-([0-9.]+);{tag};arm64-v8a", pkg.attrib.get("path", ""))
+                ch = _child(pkg, "channelRef")
+                image = f"{m[1]}/{tag}" if m else ""
+                if IMAGE_RE.match(image) and api_of(image) >= OLDEST[tag] and (ch is None or ch.attrib.get("ref") in CHANNELS[tag]):
+                    best.setdefault(api_of(image), image)
+    return [best[k] for k in sorted(best, reverse=True)]
+
+
+def pick_image(kind: str, version: str | None) -> str:
+    """The image for "37.2", or the newest one. Without a connection, one that is already here will do."""
+    if version is not None and not VERSION_RE.match(version):
+        raise Fail("The Android version is an API level, for example 37.2.")
+    try:
+        images = offered_images(kind)
+    except Fail:
+        images = [i for i in reversed(installed_images()) if (i.endswith(f"/{DESKTOP}")) == (kind == "desktop")]
+    match = [i for i in images if version is None or i.split("/")[0] == version]
+    if not match:
+        raise Fail(f"Google offers no Android {version or 'image'} for a {kind} now. See --android-versions.")
+    return match[0]
+
+
+def cmd_licenses(assume_yes: bool) -> None:
+    """Asks for every license that adding a phone, tablet or desktop can need, so the page never has to."""
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        accept_licenses([w[0] for w in wanted_packages([pick_image("phone", None), pick_image("desktop", None)], Path(tmp))], assume_yes)
+    say("Google's licenses are accepted.")
+
+
+def sdk_complete(images: list[str]) -> bool:
+    return all((SDK / tool / ".aemu-revision").exists() for tool in ("emulator", "platform-tools")) and all(map(has_image, images))
+
+
+def ensure_image(image: str) -> None:
+    if has_image(image):
+        return
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        pkg, base_url, dest = image_package(image, Path(tmp))
+        accept_licenses([pkg], False)
+        install_package(pkg, base_url, dest)
+
+
+def install_package(pkg: dict[str, Any], base_url: str, dest: Path) -> None:
+    install_zip(pkg, base_url, dest)
+    (dest / ".aemu-revision").write_text(".".join(map(str, pkg["rev"])), encoding="utf-8")
+
+
+def sdk_package_current(pkg: dict[str, Any], dest: Path) -> bool:
+    try:
+        return (dest / ".aemu-revision").read_text(encoding="utf-8").strip() == ".".join(map(str, pkg["rev"]))
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- AVD files (no avdmanager, so no Java)
+def avd_home(name: str) -> Path:
+    return DEVICES / name
+
+
+def avd_dir(name: str) -> Path:
+    return avd_home(name) / f"{name}.avd"
+
+
+def base_config(d: dict[str, Any]) -> dict[str, str]:
+    p = PROFILES[d["type"]]
+    return {
+        "AvdId": d["name"], "avd.ini.displayname": d["name"], "avd.ini.encoding": "UTF-8",
+        "PlayStore.enabled": "true", "abi.type": "arm64-v8a", "hw.cpu.arch": "arm64",
+        "hw.device.name": p["device"], "hw.device.manufacturer": "Google",
+        "hw.lcd.width": str(p["width"]), "hw.lcd.height": str(p["height"]), "hw.lcd.density": str(p["density"]),
+        "hw.initialOrientation": p["orientation"], "hw.mainKeys": "no", "hw.sdCard": "no",
+        "hw.accelerometer": "yes", "hw.audioInput": "no", "hw.camera.back": "none", "hw.camera.front": "none",
+        "showDeviceFrame": "no", "skin.dynamic": "yes", "fastboot.forceColdBoot": "yes",
+    }
+
+
+def owned_config(d: dict[str, Any]) -> dict[str, str]:
+    """Keys set on every start, replacing any earlier value (the emulator keeps the first of a repeated key)."""
+    image = image_of(d)
+    api, tag = image.split("/")
+    return {"image.sysdir.1": image_rel(image) + "/", "tag.id": tag, "tag.display": TAG_DISPLAY[tag], "target": f"android-{api}",
+            "hw.ramSize": str(PROFILES[d["type"]]["ram"]), "hw.cpu.ncore": str(d.get("cores", DEFAULT_CORES)),
+            "hw.keyboard": "yes", "hw.keyboard.lid": "no", "hw.gpu.enabled": "yes", "hw.gpu.mode": "auto"}
+
+
+def read_ini(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        k, sep, v = line.partition("=")
+        if sep and k.strip() and k.strip() not in out:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def write_ini(path: Path, values: dict[str, str]) -> None:
+    for k, v in values.items():
+        if "\n" in k or "\n" in v or "=" in k:
+            raise Fail("Bad AVD setting.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+
+
+def prepare_avd(d: dict[str, Any]) -> None:
+    """Creates the AVD on first use, then applies the keys this script owns."""
+    ad = avd_dir(d["name"])
+    cfg = read_ini(ad / "config.ini") or base_config(d)
+    cfg.update(owned_config(d))
+    if not (ad / "userdata-qemu.img").exists():   # storage can change until the first boot
+        cfg["disk.dataPartition.size"] = f"{d['size']}G"
+    write_ini(ad / "config.ini", cfg)
+    write_ini(avd_home(d["name"]) / f"{d['name']}.ini",
+              {"avd.ini.encoding": "UTF-8", "path": str(ad), "target": cfg["target"]})
+    for lock in ad.glob("*.lock"):              # left behind by an unclean stop; they block the next boot
+        shutil.rmtree(lock, ignore_errors=True) if lock.is_dir() else lock.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- device runner (inside the device's LaunchAgent)
+def announce_once(port: int) -> None:
+    """Once the emulator's adb port is open, sends the 'host:emulator:PORT' message it would send to TCP 5037."""
+    msg = f"host:emulator:{port}".encode()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(str(ADB_SOCK))
+            s.sendall(b"%04x" % len(msg) + msg)
+    except OSError:
+        pass
+
+
+def announce(port: int, stop: threading.Event) -> None:
+    """Keeps the private adb server (socket only, never TCP 5037) aware of the emulator, also after it restarts."""
+    while not stop.is_set():
+        listed = adb(["devices"], timeout=10).stdout if (SDK / "platform-tools/adb").exists() else ""
+        known = f"emulator-{port - 1}\t" in listed
+        if not known:
+            announce_once(port)
+        stop.wait(10 if known else 5)
+
+
+def sign_in_desktop(d: dict[str, Any], stop: threading.Event) -> None:
+    """After a restart the desktop image waits at a user picker, offline. Picks its first real user (a PIN still applies)."""
+    while not stop.wait(3):
+        if adb_out(d, "getprop sys.boot_completed").strip() != "1":
+            continue
+        if adb_out(d, "am get-current-user").strip() != "0":
+            return
+        user = re.search(r"UserInfo\{([1-9]\d*):", adb_out(d, "pm list users"))
+        if user:
+            adb_out(d, f"am switch-user {user.group(1)}")
+            return
+
+
+def keyboard_mark(name: str) -> Path:
+    return RUN / f"{name}.keyboard"     # there while someone wants the on-screen keyboard; gone when the device stops
+
+
+def hide_keyboard(d: dict[str, Any], stop: threading.Event) -> None:
+    """The on-screen keyboard is off at every start, on every device. Turning it on lasts until the device stops."""
+    while not stop.wait(2) and not keyboard_mark(d["name"]).exists():
+        if adb_out(d, "getprop sys.boot_completed").strip() != "1":
+            continue
+        if d["type"] == "desktop" and adb_out(d, "am get-current-user").strip() == "0":
+            continue   # the user who gets the desktop isn't signed in yet
+        adb_out(d, KEYBOARD_HIDE)
+        if "/" in adb_out(d, "settings --user $(am get-current-user) get secure aemu_keyboard_main"):
+            say("[android-emu] on-screen keyboard: off")
+            return
+
+
+def graceful_stop(serial: str, child: subprocess.Popen[bytes]) -> None:
+    """Flushes Android's data and powers it off before the emulator is killed, so userdata is never torn."""
+    # Android's own shutdown writes out settings still in memory; "reboot -p" alone cuts the last second or two off.
+    adb(["-s", serial, "shell", "svc power shutdown || { sync; reboot -p; }"], timeout=10)
+    for _ in range(50):
+        if child.poll() is not None:
+            return
+        time.sleep(0.5)
+    adb(["-s", serial, "emu", "kill"], timeout=5)
+    try:
+        child.wait(10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+
+
+def dhcp_dns() -> list[str]:
+    """The DNS servers the LAN's DHCP gave this Mac, even if a VPN or a manual entry overrides them on the Mac."""
+    route = run(["/sbin/route", "-n", "get", "default"], timeout=5).stdout
+    first = re.search(r"interface: (en\d+)", route)
+    names = run(["/sbin/ifconfig", "-l"], timeout=5).stdout.split()
+    for nic in dict.fromkeys(([first.group(1)] if first else []) + [n for n in names if re.fullmatch(r"en\d+", n)]):
+        packet = run(["/usr/sbin/ipconfig", "getpacket", nic], timeout=5).stdout
+        m = re.search(r"^domain_name_server \(ip_mult\): \{([^}]*)\}", packet, re.M)
+        servers = [x.strip() for x in m.group(1).split(",") if IP_RE.match(x.strip())] if m else []
+        if servers:
+            return servers[:4]   # the emulator takes at most four
+    return []
+
+
+def emulator_args(d: dict[str, Any], s: dict[str, Any], dns: list[str]) -> list[str]:
+    say(f"[android-emu] DNS: {', '.join(dns) or 'no DHCP servers found, using the Mac settings'}")
+    return [str(SDK / "emulator/emulator"), "-avd", d["name"], "-port", str(console_port(d["slot"])),
+            "-accel", "on", *(GPU_FROM_37 if api_of(image_of(d)) >= (37,) else GPU_BEFORE), "-no-audio", "-no-boot-anim", "-no-snapshot", "-no-metrics",
+            "-timezone", s["tz"], *(["-no-window"] if s["windows"] == "hidden" else []),
+            *(["-dns-server", ",".join(dns)] if dns else [])]
+
+
+def filter_mark(name: str) -> Path:
+    return RUN / f"{name}.filter"       # made by the filter itself, once it is inside the emulator
+
+
+def profile_file(name: str) -> Path:
+    return RUN / f"{name}.profile"      # its size is the profile's number, which the filter reads for every connection
+
+
+def profile_of(d: dict[str, Any]) -> str:
+    p = d.get("profile", "home")
+    return p if p in NET_PROFILES else "offline"   # an unknown value must not open the LAN
+
+
+def set_profile_file(d: dict[str, Any]) -> None:
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = RUN / f".{d['name']}.profile"
+    tmp.write_bytes(b"x" * NET_PROFILES.index(profile_of(d)))
+    os.replace(tmp, profile_file(d["name"]))
+
+
+def filter_env(d: dict[str, Any], dns: list[str]) -> dict[str, str]:
+    """Loads src/macos/netfilter.c into this device's emulator only. The home profile blocks nothing."""
+    filter_mark(d["name"]).unlink(missing_ok=True)
+    set_profile_file(d)
+    return {"DYLD_INSERT_LIBRARIES": str(NETFILTER), "AEMU_ALLOW_DNS": ",".join(dns),
+            "AEMU_FILTER_MARK": str(filter_mark(d["name"])), "AEMU_PROFILE_FILE": str(profile_file(d["name"])),
+            "AEMU_PORT_FILE": str(PORT_FILE), "AEMU_WINDOW": settings()["windows"]}
+
+
+def require_filter(d: dict[str, Any], stop: threading.Event, asked: threading.Event) -> None:
+    """Fails closed: if the filter isn't in the emulator, the device is stopped rather than left on the LAN, or able
+    to reach the manager's page for this Mac (server.py keeps that page shut until the filter is in)."""
+    if not stop.wait(15) and not filter_mark(d["name"]).exists():
+        say("[android-emu] The network filter didn't load: stopping the device.")
+        asked.set()
+
+
+def cmd_run(name: str) -> int:
+    d, s = find_device(name), settings()
+    prepare_avd(d)
+    env = android_env()
+    env["ANDROID_AVD_HOME"] = str(avd_home(name))
+    serial = serial_of(d)
+    say(f"[android-emu] booting {name} (adb: {serial}, window on this Mac)")
+    dns = dhcp_dns()
+    if not NETFILTER.exists():
+        say("[android-emu] The network filter is missing: not starting.")
+        return 0   # not a crash: launchd must not retry
+    say(f"[android-emu] network profile: {profile_of(d)}")
+    env.update(filter_env(d, dns))
+    child = subprocess.Popen(emulator_args(d, s, dns), env=env, stdin=subprocess.DEVNULL)
+    RUN.mkdir(parents=True, exist_ok=True)
+    write_json(RUN / f"{name}.json", {"pid": child.pid, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "guard": True})
+    stop, asked = threading.Event(), threading.Event()
+    threading.Thread(target=announce, args=(console_port(d["slot"]) + 1, stop), daemon=True).start()
+    keyboard_mark(name).unlink(missing_ok=True)
+    threading.Thread(target=hide_keyboard, args=(d, stop), daemon=True).start()
+    if d["type"] == "desktop":
+        threading.Thread(target=sign_in_desktop, args=(d, stop), daemon=True).start()
+    threading.Thread(target=require_filter, args=(d, stop, asked), daemon=True).start()
+
+    # The handler only sets a flag: shutting down from inside it would deadlock on Popen's wait lock.
+    signal.signal(signal.SIGTERM, lambda signum, frame: asked.set())
+    try:
+        while child.poll() is None:
+            if asked.wait(0.5):
+                stop.set()
+                graceful_stop(serial, child)
+        code = child.returncode
+    finally:
+        stop.set()
+        for left in (RUN / f"{name}.json", filter_mark(name), profile_file(name), keyboard_mark(name)):
+            left.unlink(missing_ok=True)
+    # A stop we asked for is a clean exit (launchd must not restart it); a crash keeps its code.
+    return 0 if asked.is_set() else code
+
+
+# ---------------------------------------------------------------- device commands
+def device_agent(d: dict[str, Any]) -> None:
+    # Never restarted by launchd, not even after a crash: a device runs only when someone starts it (or see autostart).
+    write_plist(device_plist(d["name"]), device_label(d["name"]), [str(BIN), "--run", d["name"]],
+                LOGS / f"{d['name']}.log", False, exit_timeout=45)
+
+
+def autostart_plist() -> Path:
+    return AGENTS / f"{LABEL}.autostart.plist"
+
+
+def sync_autostart() -> None:
+    """The login agent exists only while a device wants it. It isn't loaded here, so it first runs at the next login."""
+    if not any(d.get("autostart") for d in devices()):
+        autostart_plist().unlink(missing_ok=True)
+        return
+    write_plist(autostart_plist(), f"{LABEL}.autostart", [str(BIN), "--autostart-run"], LOGS / "autostart.log", False)
+
+
+def cmd_autostart(name: str, on: bool) -> None:
+    find_device(name)
+    remember(name, "autostart", on)
+    sync_autostart()
+    say(f"{name} starts {'when you log in to this Mac' if on else 'only when you start it'}.")
+
+
+def cmd_autostart_run() -> None:
+    """At login. Waits for the network first, since a device takes its DNS servers from the LAN when it starts."""
+    end = time.monotonic() + 60
+    while not dhcp_dns() and time.monotonic() < end:
+        time.sleep(2)
+    for d in devices():
+        if d.get("autostart") and device_state(d) not in ("active", "activating"):
+            try:
+                cmd_service("start", d["name"])
+            except (Fail, subprocess.SubprocessError) as e:
+                say(f"{d['name']}: {e}")   # the others still start
+
+
+def start(d: dict[str, Any]) -> None:
+    if not has_image(image_of(d)):
+        raise Fail(f"{android_name(image_of(d))} isn't installed: use Updates in the page, or --update-sdk.")
+    if not NETFILTER.exists():
+        raise Fail(NO_FILTER)
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    trim_log(LOGS / f"{d['name']}.log")
+    device_agent(d)
+    if not agent_state(device_label(d["name"]))["pid"]:
+        agent_unload(device_label(d["name"]))   # launchd keeps a stopped device's old rules until it is loaded again
+    agent_load(device_plist(d["name"]), device_label(d["name"]))
+    say(f"Started {d['name']}.")
+
+
+def stop(d: dict[str, Any]) -> None:
+    agent_unload(device_label(d["name"]))
+    (RUN / f"{d['name']}.json").unlink(missing_ok=True)
+    say(f"Stopped {d['name']}.")
+
+
+def targets(name: str) -> list[dict[str, Any]]:
+    return devices() if name == "all" else [find_device(name)]
+
+
+def cmd_service(verb: str, name: str) -> None:
+    with Lock():
+        for d in targets(name):
+            if verb in ("stop", "restart"):
+                stop(d)
+            if verb in ("start", "restart"):
+                start(d)
+
+
+def free_slot(devs: list[dict[str, Any]]) -> int:
+    used = {d["slot"] for d in devs}
+    for s in range(1, MAX_SLOTS + 1):
+        if s not in used:
+            return s
+    raise Fail(f"All {MAX_SLOTS} device slots are in use.")
+
+
+def next_name(kind: str, devs: list[dict[str, Any]]) -> str:
+    names = {d["name"] for d in devs}
+    return next(f"{kind}-{i}" for i in range(1, 100) if f"{kind}-{i}" not in names)
+
+
+def checked_int(v: str | None, lo: int, hi: int, label: str) -> int | None:
+    if v is None:
+        return None
+    if not re.fullmatch(r"\d{1,6}", v) or not lo <= int(v) <= hi:
+        raise Fail(f"{label} must be a whole number from {lo} to {hi}.")
+    return int(v)
+
+
+def cmd_add(kind: str, a: argparse.Namespace) -> None:
+    if kind not in PROFILES:
+        raise Fail("--device must be phone, tablet or desktop.")
+    with Lock():
+        devs = devices()
+        name = a.name or next_name(kind, devs)
+        if not NAME_RE.match(name):
+            raise Fail("Names are lowercase letters, digits and dashes (up to 31).")
+        if any(d["name"] == name for d in devs):
+            raise Fail(f"There is already a device named {name}.")
+        if avd_home(name).exists():
+            raise Fail(f"Data of an earlier {name} is still here: remove it with Clean up first, or pick another name.")
+        d = {"name": name, "type": kind, "slot": free_slot(devs),
+             "size": checked_int(a.data_size, 2, 512, "Storage") or DEFAULT_SIZE,
+             "cores": checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or DEFAULT_CORES,
+             "profile": a.net_profile or "home", "image": pick_image(kind, a.android)}
+        ensure_image(d["image"])
+        save_devices(devs + [d])
+        avd_home(name).mkdir(parents=True, mode=0o700)
+        prepare_avd(d)
+        say(f"Added {kind} {name} with {android_name(d['image'])}.")
+        start(d)
+
+
+def cmd_change(a: argparse.Namespace) -> None:
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == a.name), None)
+        if d is None:
+            raise Fail(f"No device named {a.name}.")
+        size = checked_int(a.data_size, 2, 512, "Storage")
+        if size and size != d["size"] and (avd_dir(d["name"]) / "userdata-qemu.img").exists():
+            raise Fail("Storage can only change with a factory reset once the device has booted.")
+        d["size"] = size or d["size"]
+        d["cores"] = checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or d.get("cores", DEFAULT_CORES)
+        save_devices(devs)
+        running = device_state(d) in ("active", "activating")
+        if running:
+            stop(d)
+        prepare_avd(d)
+        if running:
+            start(d)
+        say(f"Saved {d['name']}.")
+
+
+def cmd_reset(name: str, size: str | None) -> None:
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        was = device_state(d) in ("active", "activating")
+        stop(d)
+        d["size"] = checked_int(size, 2, 512, "Storage") or d["size"]
+        forget_settings(d)
+        save_devices(devs)
+        shutil.rmtree(avd_dir(name), ignore_errors=True)
+        prepare_avd(d)
+        say(f"Factory reset {name}: apps, Google sign-in and settings are gone.")
+        if was:
+            start(d)
+
+
+def cmd_remove(name: str, purge: bool) -> None:
+    with Lock():
+        d = find_device(name)
+        stop(d)
+        device_plist(name).unlink(missing_ok=True)
+        save_devices([x for x in devices() if x["name"] != name])
+        sync_autostart()
+        if purge:
+            shutil.rmtree(avd_home(name), ignore_errors=True)
+            shutil.rmtree(SNAPSHOTS / name, ignore_errors=True)
+            say(f"Removed {name}, its data and its snapshots.")
+        else:
+            say(f"Removed {name}. Its data stays until Clean up.")
+
+
+def cmd_profile(name: str, profile: str | None) -> None:
+    """Live switch: the filter checks the profile for every connection Android opens."""
+    if profile is None:
+        raise Fail(f"Add --net-profile with one of: {', '.join(NET_PROFILES)}.")
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        if profile != "home" and not NETFILTER.exists():
+            raise Fail(NO_FILTER)
+        running = device_state(d) == "active"
+        if profile != "home" and running and not filter_mark(name).exists():
+            raise Fail(f"{name} started before this feature was installed: restart it once, then try again.")
+        d["profile"] = profile
+        save_devices(devs)
+        if running and filter_mark(name).exists():
+            set_profile_file(d)
+            # Drops what is already connected, as when changing networks: open connections aren't checked again.
+            adb_out(d, "cmd connectivity airplane-mode enable; sleep 1; cmd connectivity airplane-mode disable")
+    say(f"Network profile of {name}: {profile}.")
+
+
+# ---------------------------------------------------------------- snapshots and clones
+@contextlib.contextmanager
+def paused(d: dict[str, Any]) -> Iterator[None]:
+    """Stops the device cleanly, so its disks are complete, and starts it again afterwards if it was running."""
+    was = device_state(d) in ("active", "activating")
+    if was:
+        stop(d)
+    try:
+        yield
+    finally:
+        if was:
+            start(d)
+
+
+def copy_disks(src: Path, dst: Path) -> None:
+    """An APFS clone: instant, and it only takes space for what changes later. Lands at dst complete or not at all."""
+    if not (src / "config.ini").exists():
+        raise Fail("This device has no data yet: start it once first.")
+    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = Path(tempfile.mkdtemp(prefix=".copy-", dir=str(dst.parent)))
+    try:
+        run(["/bin/cp", "-Rc", str(src), str(tmp / "avd")], timeout=1800, check=True)
+        for lock in (tmp / "avd").glob("*.lock"):
+            shutil.rmtree(lock) if lock.is_dir() else lock.unlink()
+        os.replace(tmp / "avd", dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def snapshots(name: str) -> list[dict[str, Any]]:
+    """Newest first."""
+    out = []
+    for p in (SNAPSHOTS / name).glob("*/meta.json"):
+        meta = read_json(p, {})
+        if NAME_RE.match(p.parent.name) and isinstance(meta, dict):
+            image = str(meta.get("image") or FIRST_IMAGE.get(str(meta.get("type")), ""))
+            if IMAGE_RE.match(image):
+                out.append({"name": p.parent.name, "created": str(meta.get("created", "")), "image": image, "android": android_name(image)})
+    return sorted(out, key=lambda x: x["created"], reverse=True)
+
+
+def snapshot_dir(name: str, snap: str) -> Path:
+    if not NAME_RE.match(snap or ""):
+        raise Fail("Snapshot names are lowercase letters, digits and dashes (up to 31).")
+    return SNAPSHOTS / name / snap
+
+
+def take_snapshot(d: dict[str, Any], snap: str) -> None:
+    """Of a stopped device."""
+    dest = snapshot_dir(d["name"], snap)
+    if dest.exists():
+        raise Fail(f"{d['name']} already has a snapshot named {snap}.")
+    copy_disks(avd_dir(d["name"]), dest / "avd")
+    write_json(dest / "meta.json", {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "type": d["type"], "size": d["size"], "image": image_of(d),
+                                    "animations_off": bool(d.get("animations_off"))})
+
+
+def put_back(d: dict[str, Any], snap: str) -> None:
+    """Of a stopped device: its disks, storage size and Android version. The caller saves the device list."""
+    src, name = snapshot_dir(d["name"], snap), d["name"]
+    meta = read_json(src / "meta.json", {})
+    new, old = avd_home(name) / "restore.new", avd_home(name) / "restore.old"
+    for left in (new, old):
+        shutil.rmtree(left, ignore_errors=True)
+    copy_disks(src / "avd", new)
+    if avd_dir(name).exists():
+        os.replace(avd_dir(name), old)
+    os.replace(new, avd_dir(name))
+    shutil.rmtree(old, ignore_errors=True)
+    d["animations_off"] = bool(meta.get("animations_off"))
+    d["size"], d["image"] = meta.get("size", d["size"]), meta.get("image", FIRST_IMAGE[d["type"]])
+
+
+def cmd_snapshot(name: str, snap: str | None) -> None:
+    with Lock():
+        d = find_device(name)
+        snap = snap or time.strftime("%Y-%m-%d-%H%M%S")
+        if snapshot_dir(name, snap).exists():
+            raise Fail(f"{name} already has a snapshot named {snap}.")
+        with paused(d):
+            take_snapshot(d, snap)
+        say(f"Saved snapshot {snap} of {name}.")
+
+
+def cmd_restore(name: str, snap: str) -> None:
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        meta = read_json(snapshot_dir(name, snap) / "meta.json", None)
+        if not isinstance(meta, dict):
+            raise Fail(f"{name} has no snapshot named {snap}.")
+        if meta.get("type") != d["type"]:
+            raise Fail(f"That snapshot is of a {meta.get('type')}, and {name} is a {d['type']}.")
+        ensure_image(str(meta.get("image") or FIRST_IMAGE[d["type"]]))
+        with paused(d):
+            put_back(d, snap)
+            save_devices(devs)
+        say(f"{name} is back to snapshot {snap}.")
+
+
+def booted(d: dict[str, Any], timeout: int = 300) -> bool:
+    """Waits until Android, in the version the device should have, is up."""
+    want, end = str(api_of(image_of(d))[0]), time.monotonic() + timeout
+    while time.monotonic() < end and device_state(d) in ("active", "activating"):
+        if adb_out(d, "getprop sys.boot_completed; getprop ro.build.version.sdk").split() == ["1", want]:
+            return True
+        time.sleep(2)
+    return False
+
+
+def cmd_upgrade(name: str, version: str | None) -> None:
+    """Moves a device to a newer Android and keeps its data, as a phone's own update does. Android can't go back, so a
+    snapshot is taken first, and put back by itself if the new version doesn't start."""
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        old, new = image_of(d), pick_image(d["type"], version)
+        if api_of(new) <= api_of(old):
+            raise Fail(f"{name} has {android_name(old)} already. Android can't go back to an older version: restore a snapshot for that.")
+        ensure_image(new)
+        was = device_state(d) in ("active", "activating")
+        if was:
+            stop(d)
+        snap = None
+        if (avd_dir(name) / "userdata-qemu.img").exists():
+            snap = f"before-api-{new.split('/')[0].replace('.', '-')}-{time.strftime('%H%M%S')}"
+            take_snapshot(d, snap)
+            say(f"Saved snapshot {snap}.")
+        d["image"] = new
+        save_devices(devs)
+        prepare_avd(d)
+        say(f"Starting {name} with {android_name(new)}...")
+        start(d)
+        ok = booted(d)
+        if not ok or not was:
+            stop(d)
+        if not ok:
+            if snap:
+                put_back(d, snap)
+            d["image"] = old
+            save_devices(devs)
+            prepare_avd(d)
+            if was:
+                start(d)
+            raise Fail(f"{android_name(new)} didn't start on {name}, so it is back on {android_name(old)} with its data.")
+        say(f"{name} now has {android_name(new)}." + (f" To go back, restore {snap}." if snap else ""))
+
+
+def cmd_versions(kind: str | None, as_json: bool) -> None:
+    out = {k: [{"version": i.split("/")[0], "name": android_name(i), "installed": has_image(i)} for i in offered_images(k)]
+           for k in ([kind] if kind else ("phone", "desktop"))}
+    if as_json:
+        print(json.dumps(out))
+        return
+    for k, images in out.items():
+        for x in images:
+            say(f"{'phone, tablet' if k == 'phone' else k}: {x['version']:<6} {x['name']}{'  (installed)' if x['installed'] else ''}")
+
+
+def cmd_delete_snapshot(name: str, snap: str) -> None:
+    with Lock():
+        find_device(name)
+        path = snapshot_dir(name, snap)
+        if not path.exists():
+            raise Fail(f"{name} has no snapshot named {snap}.")
+        safe_rmtree(path)
+        say(f"Deleted snapshot {snap} of {name}.")
+
+
+def cmd_clone(name: str, new: str | None) -> None:
+    with Lock():
+        devs, src = devices(), find_device(name)
+        new = new or next_name(src["type"], devs)
+        if not NAME_RE.match(new):
+            raise Fail("Names are lowercase letters, digits and dashes (up to 31).")
+        if any(x["name"] == new for x in devs) or avd_home(new).exists():
+            raise Fail(f"There is already a device, or data of one, named {new}.")
+        d = {**src, "name": new, "slot": free_slot(devs), "autostart": False}
+        with paused(src):
+            copy_disks(avd_dir(name), avd_dir(new))
+        # The disks refer to each other by file name only; just the AVD's own name changes.
+        (avd_dir(new) / "hardware-qemu.ini").unlink(missing_ok=True)
+        cfg = read_ini(avd_dir(new) / "config.ini")
+        cfg.update({"AvdId": new, "avd.ini.displayname": new})
+        write_ini(avd_dir(new) / "config.ini", cfg)
+        prepare_avd(d)
+        save_devices(devs + [d])
+        say(f"Cloned {name} to {new}.")
+        start(d)
+
+
+# ---------------------------------------------------------------- in-device settings (adb, immediate)
+def running_device(name: str) -> dict[str, Any]:
+    d = find_device(name)
+    if device_state(d) != "active":
+        raise Fail(f"{name} isn't running.")
+    return d
+
+
+def adb_shell(d: dict[str, Any], command: str) -> None:
+    p = adb(["-s", serial_of(d), "shell", command])
+    if p.returncode != 0:
+        raise Fail(f"adb: {(p.stderr or p.stdout).strip()[:300] or 'failed'}")
+
+
+# "Hide" has to switch the keyboard app off: Android's own setting leaves a toolbar strip inside apps. Typing from the
+# page still works, because it arrives as a hardware keyboard. The names are kept on the device, so "Show" can undo it.
+# Android then falls back to Google's voice typing, and turns that on again at every start, so its app goes off as well.
+# It also does speech, which can't be heard here (-no-audio). Other input apps, such as password managers, stay installed.
+VOICE = "com.google.android.tts"
+KEYBOARD_HIDE = f"""U=$(am get-current-user); settings --user $U put secure show_ime_with_hard_keyboard 0
+MAIN=$(settings --user $U get secure aemu_keyboard_main)
+case "$MAIN" in */*) ;; *) MAIN=$(settings --user $U get secure default_input_method); IDS=$(ime list -s --user $U)
+case "$MAIN" in */*) ;; *) exit 0;; esac
+settings --user $U put secure aemu_keyboard_main "$MAIN"; settings --user $U put secure aemu_keyboard_ids "$(echo $IDS)"
+for i in $IDS; do ime disable --user $U $i; done; pm disable-user --user $U ${{MAIN%%/*}};; esac
+case "$(ime list -a -s --user $U)" in *{VOICE}/*) pm disable-user --user $U {VOICE};; esac"""
+KEYBOARD_SHOW = f"""U=$(am get-current-user); MAIN=$(settings --user $U get secure aemu_keyboard_main)
+case "$MAIN" in */*) pm enable --user $U {VOICE}; pm enable --user $U ${{MAIN%%/*}}; sleep 1
+for i in $(settings --user $U get secure aemu_keyboard_ids); do ime enable --user $U $i; done; ime set --user $U $MAIN
+settings --user $U delete secure aemu_keyboard_main; settings --user $U delete secure aemu_keyboard_ids;; esac
+settings --user $U put secure show_ime_with_hard_keyboard 1"""
+
+
+def remember(name: str, key: str, value: bool) -> None:
+    """Notes a setting in the device list, for the page to show without asking the device."""
+    with Lock():
+        devs = devices()
+        next(d for d in devs if d["name"] == name)[key] = value
+        save_devices(devs)
+
+
+def forget_settings(d: dict[str, Any]) -> None:
+    """After its data was replaced: what the page shows starts from Android's defaults again."""
+    d.pop("animations_off", None)
+
+
+def cmd_keyboard(name: str, show: bool) -> None:
+    d = running_device(name)
+    if show:
+        keyboard_mark(name).touch()   # first, so a device that is still starting doesn't hide it again
+    adb_shell(d, KEYBOARD_SHOW if show else KEYBOARD_HIDE)
+    if not show:
+        keyboard_mark(name).unlink(missing_ok=True)
+    say(f"On-screen keyboard {'on' if show else 'off'} for {name}.")
+
+
+def cmd_animations(name: str, on: bool) -> None:
+    d, v = running_device(name), "1" if on else "0"
+    adb_shell(d, " && ".join(f"settings put global {k} {v}" for k in
+                             ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")))
+    remember(name, "animations_off", not on)
+    say(f"Animations {'on' if on else 'off'} for {name}.")
+
+
+def cmd_display(name: str, density: str | None, size: str | None) -> None:
+    d = running_device(name)
+    if size is not None:
+        m = SIZE_RE.match(size)
+        if size != "reset" and not (m and all(480 <= int(x) <= 3840 for x in m.groups())):
+            raise Fail("Size is reset or WIDTHxHEIGHT, each 480 to 3840.")
+        adb_shell(d, f"wm size {size}")
+    if density is not None:
+        if density != "reset" and checked_int(density, 120, 640, "Density") is None:
+            raise Fail("Density is reset or 120 to 640.")
+        adb_shell(d, f"wm density {density}")
+    say(f"Display updated for {name}.")
+
+
+def cmd_rotate(name: str) -> None:
+    """Turns the virtual device a quarter, as in someone's hands, or back upright. Setting Android's rotation instead
+    doesn't last: its motion sensor turns the picture straight back."""
+    d = running_device(name)
+    if d["type"] == "desktop":
+        raise Fail("A desktop doesn't rotate.")
+    upright = "ROTATION_0" in adb_out(d, "settings put system accelerometer_rotation 1; dumpsys window displays | grep -m1 -oE 'mCurrentRotation=[A-Z_0-9]+'")
+    for _ in range(1 if upright else 3):   # onwards to upright: phones don't show the upside-down position in between
+        p = adb(["-s", serial_of(d), "emu", "rotate"])
+        if p.returncode != 0 or "KO" in p.stdout:
+            raise Fail(f"The emulator didn't turn {name}: {(p.stdout or p.stderr).strip()[:200]}")
+    say(f"Turned {name}.")
+
+
+UI_DUMP = "/data/local/tmp/aemu-ui.xml"
+
+
+def adb_out(d: dict[str, Any], command: str, timeout: int = 20) -> str:
+    return adb(["-s", serial_of(d), "shell", command], timeout=timeout).stdout
+
+
+def screen_texts(d: dict[str, Any]) -> list[tuple[str, int, int]]:
+    """(text, x, y) of everything readable on the screen, from Android's own accessibility dump."""
+    raw = adb_out(d, f"rm -f {UI_DUMP}; uiautomator dump {UI_DUMP} >/dev/null 2>&1; cat {UI_DUMP}; rm -f {UI_DUMP}")
+    if len(raw) > 5_000_000:
+        return []
+    try:
+        root = ET.fromstring(raw)  # nosec B314 - size-capped; expat 3.13 refuses entity bombs and fetches nothing
+    except ET.ParseError:
+        return []
+    out = []
+    for n in root.iter("node"):
+        text = (n.get("text") or n.get("content-desc") or "").strip()
+        m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds", ""))
+        if text and m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            out.append((text, (x1 + x2) // 2, (y1 + y2) // 2))
+    return out
+
+
+def install_from_store(d: dict[str, Any], ext: str) -> str:
+    """Opens the extension's Chrome Web Store page and presses the same two buttons a person would."""
+    # Wakes it and clears a swipe lock screen; a PIN or password is still asked for.
+    adb_shell(d, "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start --user current -a android.intent.action.VIEW "
+                 f"-d https://chromewebstore.google.com/detail/{ext} com.android.chrome")
+    pressed: set[str] = set()
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        time.sleep(1.5)
+        seen = screen_texts(d)
+        texts = [t for t, _, _ in seen]
+        if "Remove from Chrome" in texts or any(t.endswith("has been added to Chrome") for t in texts):
+            return "Installed" if pressed else "Already installed"
+        if "Stay signed out" in texts:
+            raise Fail("Chrome's welcome screen is showing: finish it on the desktop once, then try again.")
+        for button in ("Add extension", "Add to Chrome"):   # the confirmation first: it covers the page
+            spot = next(((x, y) for t, x, y in seen if t == button), None)
+            if spot is None or button in pressed:
+                continue
+            if button == "Add extension":
+                k = texts.index(button)
+                asked = next((n for n, t in enumerate(texts[:k]) if t.startswith("Add ") and t.endswith("?")), k)
+                say("Accepting: " + " / ".join(t for t in texts[asked:k] if t != "Cancel"))
+            adb_shell(d, f"input tap {spot[0]} {spot[1]}")
+            pressed.add(button)
+            break
+    raise Fail("Chrome didn't finish installing it in a minute. Check the desktop's screen: the page is open there.")
+
+
+def desktop_user(name: str) -> tuple[dict[str, Any], str]:
+    """The running desktop device, and the Android user its Chrome belongs to."""
+    d = running_device(name)
+    if d["type"] != "desktop":
+        raise Fail("Chrome extensions only work on a desktop device.")
+    user = adb_out(d, "am get-current-user").strip()
+    if not user.isdigit() or user == "0":
+        raise Fail(f"{name} is at its sign-in screen: click User there first, then try again.")
+    return d, user
+
+
+def locked_extensions(d: dict[str, Any], user: str) -> dict[str, str]:
+    """ID -> update URL. Noted on the device, so snapshots, clones and resets carry or drop it with the policy itself."""
+    noted = adb_out(d, f"settings --user {user} get secure aemu_locked_extensions").split()
+    pairs = [x.partition(";")[::2] for x in noted]
+    return {ext: url for ext, url in pairs if EXTENSION_RE.match(ext) and UPDATE_URL_RE.match(url)}
+
+
+def manage_user(d: dict[str, Any], user: str) -> None:
+    """Makes Google's Test DPC the manager of the desktop's user, once. Managing the whole device isn't possible there."""
+    owner = re.search(rf"User\s+{user}: admin=([^/,\s]+)", adb_out(d, "dpm list-owners"))
+    if owner and owner[1] == DPC_PKG:
+        return
+    if owner:
+        raise Fail(f"{d['name']} is managed by another app already ({owner[1]}), so extensions can't be locked here.")
+    say(f"Installing Google's Test DPC {DPC_VER} on {d['name']}: it hands Chrome the policy...")
+    with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+        apk = Path(tmp) / "testdpc.apk"
+        fetch(DPC_URL, apk, timeout=300)
+        verify(apk, "sha256", DPC_SHA256)
+        p = adb(["-s", serial_of(d), "install", "--user", user, str(apk)], timeout=180)
+    if "Success" not in p.stdout:
+        raise Fail(f"Test DPC didn't install: {(p.stdout + p.stderr).strip()[-300:]}")
+    said = adb_out(d, f"dpm set-profile-owner --user {user} {DPC_PKG}/.DeviceAdminReceiver 2>&1", timeout=30)
+    if "Success" not in said:
+        adb(["-s", serial_of(d), "uninstall", "--user", user, DPC_PKG], timeout=60)
+        if "account" in said.lower():
+            raise Fail(f"Android allows this only before an account is signed in, and {d['name']} has one. Add a new desktop device, "
+                       "lock the extension there first, then sign in.")
+        raise Fail(f"Android refused: {said.strip()[:300]}")
+
+
+def apply_locked(d: dict[str, Any], user: str, wanted: dict[str, str]) -> None:
+    value = " ".join(f"{ext};{url}" for ext, url in wanted.items())
+    policy = f"'ExtensionInstallForcelist={json.dumps([f'{ext};{url}' for ext, url in wanted.items()])}'" if wanted else ""
+    said = adb_out(d, f"dumpsys activity service {DPC_PKG}/.DeviceAdminService set-app-restrictions com.android.chrome {policy}", timeout=30)
+    if f"Set {1 if wanted else 0} app restrictions" not in said:
+        raise Fail(f"Test DPC didn't take the policy: {said.strip()[-300:]}")
+    adb_shell(d, f"settings --user {user} " + (f"put secure aemu_locked_extensions '{value}'" if wanted else "delete secure aemu_locked_extensions"))
+
+
+def chrome_has(d: dict[str, Any], user: str, ext: str) -> bool:
+    return ext in adb_out(d, f"su 0 ls /data/user/{user}/com.android.chrome/app_chrome/Default/Extensions").split()
+
+
+def cmd_lock_extension(name: str, ext: str, url: str | None) -> None:
+    """Chrome's own ExtensionInstallForcelist policy: installs it by itself, and nobody can remove it in Chrome."""
+    url = url or STORE_UPDATES
+    if not EXTENSION_RE.match(ext):
+        raise Fail("That isn't a Chrome extension ID (32 letters, a to p).")
+    if not UPDATE_URL_RE.match(url):
+        raise Fail("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
+    with Lock():
+        d, user = desktop_user(name)
+        manage_user(d, user)
+        apply_locked(d, user, {**locked_extensions(d, user), ext: url})
+        say("Chrome has the policy. Waiting for it to install the extension...")
+        adb_out(d, "pidof com.android.chrome >/dev/null || am start --user current -a android.intent.action.VIEW -d https://example.com com.android.chrome")
+        end = time.monotonic() + 60
+        while not chrome_has(d, user, ext):
+            if time.monotonic() > end:
+                raise Fail("It is locked, but Chrome hasn't installed it after a minute. Check the ID and the update URL; unlock it under Chrome extensions.")
+            time.sleep(1.5)
+    say(f"Installed and locked on {name}: {ext}.")
+
+
+def cmd_unlock_extension(name: str, ext: str) -> None:
+    with Lock():
+        d, user = desktop_user(name)
+        wanted = locked_extensions(d, user)
+        if wanted.pop(ext, None) is None:
+            raise Fail(f"{ext} isn't locked on {name}.")
+        apply_locked(d, user, wanted)
+    say(f"Unlocked {ext} on {name}. Chrome removes it.")
+
+
+def cmd_extensions(name: str, as_json: bool) -> None:
+    d, user = desktop_user(name)
+    found = [{"id": ext, "url": url, "store": url == STORE_UPDATES, "installed": chrome_has(d, user, ext)} for ext, url in locked_extensions(d, user).items()]
+    print(json.dumps(found) if as_json else "\n".join(f"{x['id']}  {x['url']}" for x in found) or "No locked extensions.")
+
+
+def cmd_extension(name: str, ext: str) -> None:
+    if not EXTENSION_RE.match(ext):
+        raise Fail("That isn't a Chrome Web Store extension ID (32 letters, a to p).")
+    d, _ = desktop_user(name)
+    say(f"Installing extension {ext} on {name}...")
+    say(f"{install_from_store(d, ext)} on {name}.")
+
+
+# ---------------------------------------------------------------- status (--list --json)
+def mem_mb(name: str) -> int | None:
+    pid = read_json(RUN / f"{name}.json", {}).get("pid")
+    if not isinstance(pid, int):
+        return None
+    p = run(["/bin/ps", "-o", "rss=", "-p", str(pid)], timeout=5)
+    return int(p.stdout.strip()) // 1024 if p.stdout.strip().isdigit() else None
+
+
+def dir_mb(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_blocks * 512
+        except OSError:
+            continue
+    return total // 1048576
+
+
+def ram_mb() -> tuple[int | None, int | None]:
+    total = run(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=5).stdout.strip() if Path("/usr/sbin/sysctl").exists() else ""
+    vm = run(["/usr/bin/vm_stat"], timeout=5).stdout if Path("/usr/bin/vm_stat").exists() else ""
+    page = re.search(r"page size of (\d+) bytes", vm)
+    free = sum(int(m) for m in re.findall(r"Pages (?:free|inactive|speculative):\s+(\d+)", vm))
+    avail = free * int(page.group(1)) // 1048576 if page else None
+    return (int(total) // 1048576 if total.isdigit() else None), avail
+
+
+def host_json(s: dict[str, Any]) -> dict[str, Any]:
+    du = shutil.disk_usage(str(BASE if BASE.exists() else HOME))
+    total, avail = ram_mb()
+    return {"cores": os.cpu_count() or 1, "ram_total_mb": total, "ram_avail_mb": avail,
+            "disk_total_mb": du.total // 1048576, "disk_free_mb": du.free // 1048576,
+            "max_fit_gb": max(0, (du.free // 1048576 - 500) * 10 // 12 // 1024)}
+
+
+def device_json(d: dict[str, Any]) -> dict[str, Any]:
+    run_info = read_json(RUN / f"{d['name']}.json", {})
+    return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"],
+            "state": device_state(d), "booted": (avd_dir(d["name"]) / "userdata-qemu.img").exists(),
+            "data_mb": dir_mb(avd_home(d["name"])), "mem_mb": mem_mb(d["name"]), "since": run_info.get("since", ""),
+            "profile": profile_of(d), "snapshots": snapshots(d["name"]),
+            "cores": d.get("cores", DEFAULT_CORES), "android": android_name(image_of(d)), "version": image_of(d).split("/")[0],
+            "keyboard_hidden": not keyboard_mark(d["name"]).exists(), "animations_off": bool(d.get("animations_off")), "autostart": bool(d.get("autostart")), "serial": serial_of(d)}
+
+
+def leftovers_json() -> list[dict[str, Any]]:
+    names = {d["name"] for d in devices()}
+    out = [{"kind": "data", "path": str(p), "size": f"{(dir_mb(p) or 0) / 1024:.1f} GB"}
+           for root in (DEVICES, SNAPSHOTS) if root.exists() for p in sorted(root.glob("*")) if p.is_dir() and p.name not in names]
+    used = images_in_use()
+    for image in installed_images():
+        path = (SDK / image_rel(image)).parent
+        if image not in used:
+            out.append({"kind": "image", "path": str(path), "size": f"{(dir_mb(path) or 0) / 1024:.1f} GB"})
+    return out
+
+
+def status_json() -> dict[str, Any]:
+    s = settings()
+    return {"version": VERSION, "settings": {"tz": s["tz"], "windows": s["windows"]},
+            "host": host_json(s), "busy": is_busy(),
+            "instances": [device_json(d) for d in devices()], "leftovers": leftovers_json(),
+            "webui": {"addresses": mac_addresses(), "installed": (AGENTS / f"{LABEL}.manager.plist").exists(),
+                      "port": s["webui_port"], "ip": s["webui_ip"]}}
+
+
+def cmd_list(as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(status_json(), separators=(",", ":")))
+        return
+    s = settings()
+    say(f"Settings: TZ {s['tz']} | version {VERSION}")
+    for d in devices():
+        say(f"  {d['name']:<16} {d['type']:<7} {device_state(d):<10} {serial_of(d)}  {d['size']} GB  {d.get('cores')} cores")
+    if not devices():
+        say("  No devices yet.")
+
+
+def tail(path: Path, lines: int) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 2_000_000))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "\n".join(data.splitlines()[-lines:])
+
+
+def cmd_logs(name: str, lines: str) -> None:
+    find_device(name)
+    print(tail(LOGS / f"{name}.log", checked_int(lines, 1, 5000, "Lines") or 200) or f"No log for {name} yet.")
+
+
+def cmd_diagnostics() -> None:
+    """For support: versions, agent states, disk and recent logs. Holds no passwords or keys."""
+    s = settings()
+    sw = run(["/usr/bin/sw_vers"], timeout=5).stdout.strip() if Path("/usr/bin/sw_vers").exists() else "?"
+    say(f"android-emu {VERSION} (macOS backend)\n{sw}\narch {os.uname().machine}, python {sys.version.split()[0]}")
+    say(f"tz {s['tz']}, manager {s['webui_ip']}:{s['webui_port']}")
+    for f in ("emulator", "platform-tools", *map(image_rel, installed_images())):
+        rev = SDK / f / ".aemu-revision"
+        say(f"sdk {f}: {rev.read_text(encoding='utf-8').strip() if rev.exists() else 'missing'}")
+    for label in (f"{LABEL}.manager", f"{LABEL}.adb"):
+        say(f"{label}: {agent_state(label)}")
+    for d in devices():
+        say(f"{d['name']}: {device_state(d)} slot {d['slot']} {serial_of(d)}")
+    for log in ("manager", "adb") + tuple(d["name"] for d in devices()):
+        say(f"---- {log}.log (last 40 lines) ----\n{tail(LOGS / f'{log}.log', 40)}")
+
+
+# ---------------------------------------------------------------- settings, cleanup, uninstall
+def cmd_settings(tz: str | None, windows: str | None, restart: bool) -> None:
+    if tz and (not TZ_RE.match(tz) or not Path("/usr/share/zoneinfo", tz).is_file()):
+        raise Fail(f"Unknown time zone: {tz}")
+    with Lock():
+        s = settings()
+        s["tz"], s["windows"] = tz or s["tz"], windows or s["windows"]
+        write_json(SETTINGS_FILE, s)
+    say(f"Time zone {s['tz']}, device windows {s['windows']}; devices pick it up when they restart.")
+    if restart:
+        cmd_service("restart", "all")
+
+
+def mac_addresses() -> list[str]:
+    """This Mac's IPv4 addresses, without loopback: what the page can offer to listen on."""
+    found = re.findall(r"^\s+inet (\S+)", run(["/sbin/ifconfig", "-a", "inet"], timeout=5).stdout, re.M)
+    return [ip for ip in dict.fromkeys(found) if IP_RE.match(ip) and not ip.startswith("127.")]
+
+
+def cmd_address(ip: str | None, port: str | None) -> None:
+    """Moves the manager to another address or port, then restarts it. It always listens on 127.0.0.1 as well."""
+    with Lock():
+        s = settings()
+        new_ip, new_port = ip or s["webui_ip"], checked_int(port, 1024, 65535, "--web-ui-port") or s["webui_port"]
+        if new_ip != "127.0.0.1" and new_ip not in mac_addresses():
+            raise Fail(f"{new_ip} isn't an address of this Mac. It has: {', '.join(mac_addresses()) or 'none'}.")
+        if new_port != s["webui_port"]:
+            for host in dict.fromkeys(("127.0.0.1", new_ip)):
+                with socket.socket() as probe:
+                    try:
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        probe.bind((host, new_port))
+                    except OSError:
+                        raise Fail(f"Port {new_port} is already in use on {host}.") from None
+        s["webui_ip"], s["webui_port"] = new_ip, new_port
+        make_cert(new_ip)
+        write_json(SETTINGS_FILE, s)
+    say(f"The manager moves to https://{new_ip}:{new_port}/ now; on this Mac also https://localhost:{new_port}/")
+    restart_manager_later()
+
+
+def restart_manager_later() -> None:
+    """Its own session: launchd stops the manager's process group, which this may run in."""
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(LOGS / "update.log", "ab") as log_file:
+        subprocess.Popen([str(BIN), "--restart-manager", "--delay"], stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                         start_new_session=True)
+
+
+def cmd_restart_manager(delay: bool) -> None:
+    if delay:
+        time.sleep(2)   # lets the page hear that this worked
+    with Lock():
+        load_manager(settings())
+    say("The manager was restarted.")
+
+
+def manager_answers(port: int) -> bool:
+    p = run([CURL, "-sk", "-m", "3", f"https://127.0.0.1:{port}/healthz"], timeout=10)
+    return p.returncode == 0 and p.stdout == "ok"
+
+
+def cmd_break_glass() -> None:
+    """The way in when locked out or when the page is down. Only this macOS account can run it."""
+    s = settings()
+    port = s["webui_port"]
+    if not manager_answers(port):
+        say("The manager doesn't answer: restarting it.")
+        load_manager(s)
+        end = time.monotonic() + 30
+        while not manager_answers(port):
+            if time.monotonic() > end:
+                raise Fail(f"The manager doesn't start. Its log: {LOGS / 'manager.log'}. Running the installer again repairs it; devices keep their data.")
+            time.sleep(0.5)
+    p = run([str(PYTHON), "-I", str(APP / "server.py"), "admin", "break-glass"], timeout=30, env=dict(os.environ, **manager_env(s)), check=True)
+    url = f"https://127.0.0.1:{port}/rescue?token={p.stdout.strip()}"
+    say(f"Break-glass access, for this Mac only, once, within 15 minutes:\n  {url}")
+    # The link goes to the browser through a private file: as an argument, other accounts could read it in the process list.
+    page = RUN / "break-glass.html"
+    page.unlink(missing_ok=True)
+    with open(os.open(page, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(f'<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Break-glass access</title>'
+                f'<meta http-equiv="refresh" content="0;url={url}"><a href="{url}">Continue</a>\n')
+    try:
+        if run(["/usr/bin/open", str(page)], timeout=15).returncode == 0:
+            time.sleep(20)   # the browser may have to start first
+    finally:
+        page.unlink(missing_ok=True)
+
+
+def safe_rmtree(path: Path) -> None:
+    """Deletes only inside this install's own folders."""
+    p = path.resolve()
+    if not any(p != r.resolve() and r.resolve() in p.parents for r in (DEVICES, SNAPSHOTS, SDK / "system-images")):
+        raise Fail(f"Refusing to delete {path}.")
+    shutil.rmtree(p)
+
+
+def cmd_cleanup() -> None:
+    with Lock():
+        for item in leftovers_json():
+            safe_rmtree(Path(item["path"]))
+            say(f"Deleted {item['path']} ({item['size']}).")
+    say("Clean up done.")
+
+
+def keychain_delete() -> None:
+    if Path(SECURITY).exists():
+        run([SECURITY, "delete-generic-password", "-a", user(), "-s", KEYCHAIN_SERVICE], timeout=15)
+
+
+def cmd_uninstall() -> None:
+    if BASE.name != "android-emu" or LOGS.name != "android-emu":
+        raise Fail("Unexpected install folder; delete it by hand.")
+    try:
+        os.setsid()   # started from the web page: leave the manager's process group, so stopping it doesn't stop us
+    except OSError:
+        pass
+    with Lock():
+        for plist in DEVICE_AGENTS.glob(f"{LABEL}.device.*.plist"):   # not the device list: it may be damaged
+            agent_unload(plist.stem)
+        agent_unload(f"{LABEL}.adb")
+        keychain_delete()
+    say("Uninstalling: devices, SDK, manager, settings and logs. The page stops now.")
+    for name in ("autostart", "manager"):   # before the files go: a running manager would write new ones
+        agent_unload(f"{LABEL}.{name}")
+    for name in ("adb", "manager", "autostart"):
+        (AGENTS / f"{LABEL}.{name}.plist").unlink(missing_ok=True)
+    shutil.rmtree(LOGS, ignore_errors=True)
+    shutil.rmtree(BASE, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- install (manager, adb server, SDK)
+def user() -> str:
+    """The account's real name (not $USER/$LOGNAME), so Terminal and launchd agree on the keychain item."""
+    u = pwd.getpwuid(os.getuid()).pw_name
+    if not USER_RE.match(u):
+        raise Fail("Unexpected user name.")
+    return u
+
+
+def keychain_ensure() -> None:
+    """The key that encrypts the manager's 2FA secret lives in the login keychain, not in a file."""
+    if run([SECURITY, "find-generic-password", "-a", user(), "-s", KEYCHAIN_SERVICE], timeout=15).returncode == 0:
+        return
+    key = base64.b64encode(secrets.token_bytes(32)).decode()
+    # Sent on stdin to `security -i`, so the key never appears in a process listing.
+    cmd = f'add-generic-password -a "{user()}" -s "{KEYCHAIN_SERVICE}" -l "android-emu web manager" -w "{key}"\n'
+    p = run([SECURITY, "-i"], timeout=30, stdin=None, input=cmd)
+    if p.returncode != 0 or "error" in (p.stdout + p.stderr).lower():
+        raise Fail("Couldn't store the manager key in the login keychain.")
+
+
+def make_cert(ip: str) -> None:
+    crt, key, made_for = TLS / "web-ui.crt", TLS / "web-ui-cert.key", TLS / "web-ui.ip"
+    if crt.exists() and key.exists() and made_for.exists() and made_for.read_text(encoding="utf-8").strip() == ip:
+        return   # the certificate names the address, so a new --web-ui-ip needs a new one
+    TLS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    code = ("import sys,datetime,ipaddress\n"
+            "from cryptography import x509\nfrom cryptography.x509.oid import NameOID\n"
+            "from cryptography.hazmat.primitives import hashes,serialization\n"
+            "from cryptography.hazmat.primitives.asymmetric import ec\n"
+            "k=ec.generate_private_key(ec.SECP256R1());n=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,'android-emu')])\n"
+            "t=datetime.datetime.now(datetime.timezone.utc)\n"
+            "san=x509.SubjectAlternativeName([x509.DNSName('localhost'),x509.IPAddress(ipaddress.ip_address('127.0.0.1')),"
+            "x509.IPAddress(ipaddress.ip_address(sys.argv[1]))])\n"
+            "c=x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(k.public_key()).serial_number(x509.random_serial_number())"
+            ".not_valid_before(t).not_valid_after(t+datetime.timedelta(days=825)).add_extension(san,False).sign(k,hashes.SHA256())\n"
+            "open(sys.argv[3],'wb').write(k.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))\n"
+            "open(sys.argv[2],'wb').write(c.public_bytes(serialization.Encoding.PEM))\n")
+    old = os.umask(0o077)
+    try:
+        run([sys.executable, "-I", "-c", code, ip, str(crt), str(key)], timeout=60, check=True)
+        made_for.write_text(ip + "\n", encoding="utf-8")
+    finally:
+        os.umask(old)
+
+
+def manager_env(s: dict[str, Any]) -> dict[str, str]:
+    return {"AEMU_SETUP": str(BIN), "WEBUI_DIR": str(WEB_UI), "WEBUI_STATE": str(WEB_STATE),
+            "WEBUI_KEY_KEYCHAIN": KEYCHAIN_SERVICE, "WEBUI_CERT": str(TLS / "web-ui.crt"),
+            "WEBUI_CERT_KEY": str(TLS / "web-ui-cert.key"), "ADB_SOCKET": str(ADB_SOCK),
+            "WEBUI_KEEP_AWAKE": "" if s["webui_ip"] == "127.0.0.1" else "1", "WEBUI_IP": s["webui_ip"], "WEBUI_PORT": str(s["webui_port"]), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+
+def install_agents(s: dict[str, Any]) -> None:
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    adb_plist, label = AGENTS / f"{LABEL}.adb.plist", f"{LABEL}.adb"
+    env = android_env()
+    write_plist(adb_plist, f"{LABEL}.adb", [str(SDK / "platform-tools/adb"), "-L", f"localfilesystem:{ADB_SOCK}", "server", "nodaemon"],
+                LOGS / "adb.log", True, {k: env[k] for k in ("HOME", "ANDROID_USER_HOME", "ANDROID_HOME")})
+    agent_unload(label)
+    trim_log(LOGS / "adb.log")
+    agent_load(adb_plist, label)
+    load_manager(s)
+
+
+def load_manager(s: dict[str, Any]) -> None:
+    """(Re)starts the manager with the current settings."""
+    label = f"{LABEL}.manager"
+    plist = AGENTS / f"{label}.plist"
+    write_plist(plist, label, [str(PYTHON), "-I", str(APP / "server.py")], LOGS / "manager.log", True, manager_env(s))
+    agent_unload(label)
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = RUN / ".manager.port"
+    tmp.write_bytes(b"x" * int(s["webui_port"]))   # while no manager runs, so there's never a page on an unguarded port
+    os.replace(tmp, PORT_FILE)
+    trim_log(LOGS / "manager.log")
+    agent_load(plist, label)
+
+
+def install_scrcpy() -> None:
+    dest = WEB_UI / "scrcpy-server"
+    if dest.exists() and file_digest(dest, "sha256") == SCRCPY_SHA256:
+        return
+    tmp = WEB_UI / ".scrcpy-server.tmp"
+    fetch(SCRCPY_URL, tmp, timeout=300)
+    verify(tmp, "sha256", SCRCPY_SHA256)
+    os.replace(tmp, dest)
+
+
+def needs_password(s: dict[str, Any]) -> bool:
+    """Opens the page's first-password form for 24 hours if no password is set yet."""
+    env = dict(os.environ, **manager_env(s))
+    p = run([str(PYTHON), "-I", str(APP / "server.py"), "admin", "status"], timeout=30, env=env)
+    if "Password set: yes" in p.stdout:
+        return False
+    run([str(PYTHON), "-I", str(APP / "server.py"), "admin", "open-setup"], timeout=30, env=env, check=True)
+    return True
+
+
+def cmd_install(a: argparse.Namespace) -> None:
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        raise Fail("This installer is for Macs with Apple silicon.")
+    if os.geteuid() == 0:
+        raise Fail("Run the installer as yourself, not with sudo: everything goes in your own Library.")
+    with Lock():
+        s = settings()
+        if a.web_ui_ip is not None:
+            if not IP_RE.match(a.web_ui_ip):
+                raise Fail("--web-ui-ip must be an IPv4 address of this Mac (127.0.0.1 = this Mac only).")
+            if a.web_ui_ip != "127.0.0.1" and a.web_ui_ip not in mac_addresses():
+                raise Fail(f"{a.web_ui_ip} isn't an address of this Mac. It has: {', '.join(mac_addresses()) or 'none'}.")
+            s["webui_ip"] = a.web_ui_ip
+        s["webui_port"] = checked_int(a.web_ui_port, 1024, 65535, "--web-ui-port") or s["webui_port"]
+        for p in (STATE, WEB_STATE, DEVICES, DEVICE_AGENTS, ANDROID_HOME_DIR / ".android"):
+            p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_json(SETTINGS_FILE, s)
+        install_scrcpy()
+        images = [] if a.no_image else sorted(images_in_use()) or installed_images()[-1:] or [pick_image("phone", None)]   # a first phone then starts without a download
+        if sdk_complete(images):   # updated from the page, when asked: never under a running device
+            say("Android's own components stay as they are; Updates on the page renews them.")
+        else:
+            cmd_licenses(a.accept_licenses)
+            install_sdk(images, a.accept_licenses)
+        keychain_ensure()
+        make_cert(s["webui_ip"])
+        first_visit = needs_password(s)   # first: it creates the sign-in file the manager needs to start
+        install_agents(s)
+    here = f"https://localhost:{s['webui_port']}/"
+    say(f"\nandroid-emu {VERSION} is installed.\n  On this Mac:       {here}\n  Settings and help: {here}local (this Mac only, no sign-in)")
+    if s["webui_ip"] != "127.0.0.1":
+        say(f"  On your network:   https://{s['webui_ip']}:{s['webui_port']}/")
+    if first_visit:
+        say("  Choose the password now. Until you do (24 hours at most), anyone who can open the page could.")
+        if sys.stdin.isatty():
+            run(["/usr/bin/open", here], timeout=15)
+
+
+# ---------------------------------------------------------------- updates (check, then only when asked)
+def updates_module() -> Any:
+    """The release checker, next to this file."""
+    sys.path.insert(0, str(APP))   # python -I leaves the script's folder out
+    import updates
+    return updates
+
+
+def check_sdk() -> dict[str, Any]:
+    res: dict[str, Any] = {"installed": [], "updates": [], "available": False, "error": None}
+    try:
+        with tempfile.TemporaryDirectory(dir=str(BASE)) as tmp:
+            wanted = wanted_packages(sorted(images_in_use() | set(installed_images())), Path(tmp))
+    except (Fail, OSError, subprocess.TimeoutExpired) as e:
+        res["error"] = f"Couldn't check Google's package list: {e}"
+        return res
+    for pkg, _, dest in wanted:
+        rev, newest = dest / ".aemu-revision", ".".join(map(str, pkg["rev"]))
+        have = rev.read_text(encoding="utf-8").strip() if rev.exists() else "missing"
+        res["installed"].append({"id": pkg["path"], "version": have, "available": newest if newest != have else None})
+        if newest != have:
+            res["updates"].append({"id": pkg["path"], "installed": have, "available": newest})
+    res["available"] = bool(res["updates"])
+    return res
+
+
+def newer_android() -> list[dict[str, str]]:
+    """Devices that could move to a newer Android. A hint, not counted as an update: staying on a version is fine."""
+    out, newest = [], {}
+    try:
+        for d in devices():
+            kind = "desktop" if d["type"] == "desktop" else "phone"
+            newest[kind] = newest.get(kind) or pick_image(kind, None)
+            if api_of(newest[kind]) > api_of(image_of(d)):
+                out.append({"device": d["name"], "has": android_name(image_of(d)), "newest": android_name(newest[kind])})
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        return []
+    return out
+
+
+def cmd_check_updates(as_json: bool) -> None:
+    u = updates_module()
+    app, sdk = u.check_app(VERSION, REPO_URL), check_sdk()
+    report = {"checked_at": int(time.time()), "app": app, "sdk": sdk, "newer_android": newer_android(),
+              "available_count": int(app["available"]) + int(sdk["available"])}
+    if as_json:
+        print(json.dumps(report))
+        return
+    say(f"Manager:  {app['current']}" + (f" -> {app['latest']}" if app["available"] else f" ({app['error'] or 'up to date'})"))
+    for x in sdk["installed"]:
+        say(f"Android:  {x['id']} {x['version']}" + (f" -> {x['available']}" if x["available"] else ""))
+    for x in report["newer_android"]:
+        say(f"{x['device']}: {x['has']}, {x['newest']} is out (--upgrade {x['device']})")
+    if sdk["error"]:
+        say(f"Android:  {sdk['error']}")
+
+
+def cmd_update_sdk(restart: bool) -> None:
+    """Replaces the emulator, adb and Android images with Google's newest. Never under a running device."""
+    with Lock():
+        running = [d for d in devices() if device_state(d) in ("active", "activating")]
+        if running and not restart:
+            raise Fail(f"Running: {', '.join(d['name'] for d in running)}. Stop them first, or choose to restart them.")
+        for d in running:
+            stop(d)
+        try:
+            install_sdk(sorted(images_in_use() | set(installed_images())), False)
+            label = f"{LABEL}.adb"
+            agent_unload(label)
+            agent_load(AGENTS / f"{label}.plist", label)
+        finally:
+            for d in running:
+                start(d)
+    say("Android components are up to date.")
+
+
+def cmd_update_app() -> None:
+    """Downloads the newest release's installer, checks it against the release's SHA-256 list, and runs it."""
+    u = updates_module()
+    app = u.check_app(VERSION, REPO_URL)
+    if app["error"]:
+        raise Fail(app["error"])
+    if not app["available"]:
+        say(f"Already running the newest version ({VERSION}).")
+        return
+    base = f"{REPO_URL}/releases/download/v{app['latest']}/"
+    dl = Path(tempfile.mkdtemp(prefix=".update-", dir=str(BASE)))
+    try:
+        script, sums = dl / u.SCRIPT_ASSET, dl / u.SUMS_ASSET
+        say(f"Downloading v{app['latest']}...")
+        fetch(base + u.SCRIPT_ASSET, script, timeout=300)
+        fetch(base + u.SUMS_ASSET, sums, timeout=60)
+        if u.verify_sum(str(sums), str(script), u.SCRIPT_ASSET) != 0:
+            raise Fail("The download doesn't match the release's checksum: nothing was installed.")
+        LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Its own session: installing restarts the manager, and launchd stops the manager's process group.
+        with open(LOGS / "update.log", "wb") as log:
+            subprocess.Popen(["/bin/sh", "-c", '/bin/bash "$1"; rm -rf "$2"', "sh", str(script), str(dl)],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    except BaseException:
+        shutil.rmtree(dl, ignore_errors=True)
+        raise
+    say(f"Installing v{app['latest']}. This page reconnects in a moment; devices keep running. Details: {LOGS / 'update.log'}")
+
+
+# ---------------------------------------------------------------- command line
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="aemu", description="android-emu for macOS (per user, no admin).")
+    add = p.add_argument
+    add("--install", action="store_true", help="install or repair: SDK, manager, adb server")
+    add("--accept-licenses", action="store_true", help="accept the Android SDK licenses without asking (read them first)")
+    add("--licenses", action="store_true", help="show and accept Google's Android SDK licenses")
+    add("--no-image", action="store_true", help="skip the Android system image (CI)")
+    add("--web-ui-ip"), add("--web-ui-port")
+    add("--list", action="store_true"), add("--json", action="store_true")
+    add("--device", choices=sorted(PROFILES)), add("--name"), add("--data-size"), add("--cores")
+    add("--net-profile", choices=NET_PROFILES, help="what Android can reach; with --device or --set-profile")
+    add("--set-profile", metavar="NAME")
+    add("--android", metavar="API", help="Android version for --device and --upgrade, for example 37.2 (default: the newest)")
+    add("--android-versions", action="store_true"), add("--upgrade", metavar="NAME")
+    add("--snapshot", metavar="NAME"), add("--restore", metavar="NAME"), add("--delete-snapshot", metavar="NAME")
+    add("--snapshot-name"), add("--clone", metavar="NAME"), add("--new-name")
+    for verb in ("start", "stop", "restart"):
+        add(f"--{verb}", metavar="NAME|all")
+    add("--reset"), add("--remove"), add("--purge", action="store_true"), add("--yes", action="store_true")
+    add("--cleanup", action="store_true"), add("--uninstall", action="store_true")
+    add("--keyboard-on"), add("--keyboard-off"), add("--animations-on"), add("--animations-off")
+    add("--rotate", metavar="NAME"), add("--display"), add("--display-density"), add("--display-size")
+    add("--install-extension", metavar="NAME"), add("--extension-id", default="")
+    add("--lock-extension", metavar="NAME", help="with --extension-id, and --update-url if it isn't in the Web Store")
+    add("--unlock-extension", metavar="NAME"), add("--extensions", metavar="NAME"), add("--update-url")
+    add("--autostart-on", metavar="NAME", help="start this device when you log in to the Mac"), add("--autostart-off", metavar="NAME")
+    add("--autostart-run", action="store_true", help=argparse.SUPPRESS)
+    add("--logs"), add("--lines", default="200"), add("--diagnostics", action="store_true")
+    add("--tz"), add("--restart-devices", action="store_true")
+    add("--check-updates", action="store_true"), add("--update-app", action="store_true"), add("--update-sdk", action="store_true")
+    add("--windows", choices=WINDOWS, help="how device windows start on this Mac")
+    add("--set-address", action="store_true", help="move the manager to --web-ui-ip and/or --web-ui-port")
+    add("--restart-manager", action="store_true"), add("--restart-manager-soon", action="store_true", help=argparse.SUPPRESS), add("--delay", action="store_true", help=argparse.SUPPRESS)
+    add("--break-glass", action="store_true", help="locked out? opens a one-time page on this Mac to reset the password or 2FA")
+    add("--run", help=argparse.SUPPRESS), add("--version", action="store_true")
+    return p
+
+
+def need_yes(a: argparse.Namespace, what: str) -> None:
+    if not a.yes:
+        raise Fail(f"{what} can't be undone: add --yes to confirm.")
+
+
+def dispatch(a: argparse.Namespace) -> int:
+    simple: list[tuple[Any, Any]] = [
+        (a.version, lambda: say(f"android-emu {VERSION} (macOS) {REPO_URL}")),
+        (a.android_versions, lambda: cmd_versions(a.device, a.json)),   # before --device, which only narrows it
+        (a.install, lambda: cmd_install(a)),
+        (a.licenses, lambda: cmd_licenses(a.accept_licenses)),
+        (a.list, lambda: cmd_list(a.json)),
+        (a.logs, lambda: cmd_logs(a.logs, a.lines)),
+        (a.diagnostics, cmd_diagnostics),
+        (a.keyboard_on, lambda: cmd_keyboard(a.keyboard_on, True)),
+        (a.keyboard_off, lambda: cmd_keyboard(a.keyboard_off, False)),
+        (a.animations_on, lambda: cmd_animations(a.animations_on, True)),
+        (a.animations_off, lambda: cmd_animations(a.animations_off, False)),
+        (a.autostart_on, lambda: cmd_autostart(a.autostart_on, True)),
+        (a.autostart_off, lambda: cmd_autostart(a.autostart_off, False)),
+        (a.autostart_run, cmd_autostart_run),
+        (a.rotate, lambda: cmd_rotate(a.rotate)),
+        (a.display, lambda: cmd_display(a.display, a.display_density, a.display_size)),
+        (a.lock_extension, lambda: cmd_lock_extension(a.lock_extension, a.extension_id, a.update_url)),
+        (a.unlock_extension, lambda: cmd_unlock_extension(a.unlock_extension, a.extension_id)),
+        (a.extensions, lambda: cmd_extensions(a.extensions, a.json)),
+        (a.install_extension, lambda: cmd_extension(a.install_extension, a.extension_id)),
+        (a.set_address, lambda: cmd_address(a.web_ui_ip, a.web_ui_port)),
+        (a.restart_manager, lambda: cmd_restart_manager(a.delay)),
+        (a.restart_manager_soon, restart_manager_later),
+        (a.break_glass, cmd_break_glass),
+        (a.tz or a.windows, lambda: cmd_settings(a.tz, a.windows, a.restart == "all")),
+        (a.start or a.stop or a.restart, lambda: cmd_service(
+            "start" if a.start else "stop" if a.stop else "restart", a.start or a.stop or a.restart)),
+        (a.device, lambda: cmd_add(a.device, a)),
+        (a.reset, lambda: (need_yes(a, "A factory reset"), cmd_reset(a.reset, a.data_size))),
+        (a.remove, lambda: (a.purge and need_yes(a, "Deleting a device's data"), cmd_remove(a.remove, a.purge))),
+        (a.cleanup, lambda: (need_yes(a, "Clean up"), cmd_cleanup())),
+        (a.uninstall, lambda: (need_yes(a, "Uninstall"), cmd_uninstall())),
+        (a.check_updates, lambda: cmd_check_updates(a.json)),
+        (a.update_app, cmd_update_app),
+        (a.update_sdk, lambda: cmd_update_sdk(a.restart_devices)),
+        (a.set_profile, lambda: cmd_profile(a.set_profile, a.net_profile)),
+        (a.upgrade, lambda: cmd_upgrade(a.upgrade, a.android)),
+        (a.snapshot, lambda: cmd_snapshot(a.snapshot, a.snapshot_name)),
+        (a.restore, lambda: (need_yes(a, "Restoring over the device's current state"), cmd_restore(a.restore, a.snapshot_name))),
+        (a.delete_snapshot, lambda: (need_yes(a, "Deleting a snapshot"), cmd_delete_snapshot(a.delete_snapshot, a.snapshot_name))),
+        (a.clone, lambda: cmd_clone(a.clone, a.new_name)),
+        (a.name, lambda: cmd_change(a)),
+    ]
+    if a.run:
+        return cmd_run(a.run)
+    for cond, fn in simple:
+        if cond:
+            fn()
+            return 0
+    parser().print_help()
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    try:
+        return dispatch(parser().parse_args(argv))
+    except Fail as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as e:
+        print(f"Error: {Path(str(e.cmd[0])).name} timed out.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

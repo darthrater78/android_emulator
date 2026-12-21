@@ -1,0 +1,23 @@
+{
+  "name": "android-emu-manager-viewer",
+  "private": true,
+  "description": "Build-time only: bundles the browser scrcpy viewer for the web manager. Nothing here runs on the Mac it is installed on.",
+  "homepage": "https://github.com/darthrater78/android_emulator",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/darthrater78/android_emulator.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "bash tools/build.sh",
+    "test": "bash tools/test.sh"
+  },
+  "devDependencies": {
+    "@yume-chan/adb": "2.6.4",
+    "@yume-chan/adb-scrcpy": "2.3.2",
+    "@yume-chan/scrcpy": "2.3.0",
+    "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
+    "@yume-chan/stream-extra": "2.6.1",
+    "esbuild": "0.28.2"
+  }
+}

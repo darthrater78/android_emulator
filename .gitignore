@@ -1,0 +1,7 @@
+.dev-skills-gates.md
+.dev-skills-handoff.md
+node_modules/
+dist/
+build/
+__pycache__/
+HANDOFF.md
