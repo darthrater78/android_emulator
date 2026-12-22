@@ -142,6 +142,23 @@ class Manager(unittest.TestCase):
             left = b""
         self.assertNotIn(b"hi", left)
 
+    def test_a_chromebooks_screen_and_nothing_else(self) -> None:
+        cookie, run = self.sign_in(), Path(self.sock).parent
+        for name in ("screen-cb.sock", "other.sock"):
+            srv = socket.socket(socket.AF_UNIX)
+            self.addCleanup(srv.close)
+            self.addCleanup((run / name).unlink, missing_ok=True)
+            srv.bind(str(run / name))
+            srv.listen()
+            if name == "screen-cb.sock":
+                threading.Thread(target=lambda s=srv: s.accept()[0].sendall(b"RFB 003.008\n"), daemon=True).start()
+        up = {**self.origin, **cookie, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "x" * 16}
+        for path, want in (("/ws/screen/", 404), ("/ws/screen/../other", 404), ("/ws/screen/%2e%2e%2fother", 404), ("/ws/screen/CB", 404),
+                           ("/ws/screen/cb/x", 404), ("/ws/other", 404), ("/ws/screen/gone", 502)):
+            self.assertEqual(self.status(self.ask("GET", path, up)), want, path)
+        self.assertEqual(self.status(self.ask("GET", "/ws/screen/cb", {**up, "Origin": "https://evil.example"})), 403)
+        self.assertIn("RFB 003.008", self.ask("GET", "/ws/screen/cb", up))
+
     def test_cross_site_and_signed_out_are_refused(self) -> None:
         cookie = self.sign_in()
         js = {"Content-Type": "application/json", "X-Requested-With": "aemu"}
@@ -218,7 +235,7 @@ class Manager(unittest.TestCase):
             self.assertEqual(act({"action": action, "name": "a", "confirm": "a", "snapshot": "s", "type": "phone"}, ok), 400, action)
         self.assertEqual(act({"action": "address", "ip": "10.0.0.1;id", "port": 8443}, ok), 400)
         ws = {**self.origin, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "x" * 16}
-        for path in ("/ws/adb", "/local/ws/adb"):
+        for path in ("/ws/adb", "/ws/screen/cb", "/local/ws/adb"):
             self.assertEqual(self.status(self.ask("GET", path, ws)), 403)
 
     def test_local_page_is_shut_while_a_device_could_reach_it(self) -> None:

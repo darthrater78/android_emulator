@@ -13,6 +13,7 @@
     "test": "bash tools/test.sh"
   },
   "devDependencies": {
+    "@novnc/novnc": "1.7.0",
     "@yume-chan/adb": "2.6.4",
     "@yume-chan/adb-scrcpy": "2.3.2",
     "@yume-chan/scrcpy": "2.3.0",

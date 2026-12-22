@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds dist/setup-android-emu-macos.sh, the single file that installs everything. Needs an Apple silicon Mac with
 # the Command Line Tools (clang, python3) and Node.js.
-#  1. bundles the browser video player (src/viewer) with esbuild -> build/viewer.js
+#  1. bundles the browser viewers (src/viewer) with esbuild -> build/viewer.js, build/chromebook.js
 #  2. compiles the per-device network filter (src/macos/netfilter.c) -> build/netfilter.dylib
 #  3. packs the app files, stamped with the version (VERSION file), behind src/macos/install.sh
 #  4. checks the result: bash -n, Python compile, node --check, no leftover markers
@@ -17,6 +17,8 @@ REPO_URL="https://github.com/darthrater78/android_emulator"
 mkdir -p build dist
 npx --no-install esbuild src/viewer/main.js --bundle --format=iife --global-name=AemuVideo \
   --target=chrome110,firefox130,safari17 --minify --legal-comments=eof --log-level=warning --outfile=build/viewer.js
+npx --no-install esbuild src/viewer/chromebook.js --bundle --format=esm \
+  --target=chrome110,firefox130,safari17 --minify --legal-comments=eof --log-level=warning --outfile=build/chromebook.js
 clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -dynamiclib -install_name netfilter.dylib -lobjc \
   -o build/netfilter.dylib src/macos/netfilter.c
 
@@ -40,7 +42,8 @@ files = {name: stamped(path).encode("utf-8") for name, path in {
     "web-ui/local.html": "src/webui/local.html", "web-ui/local.js": "src/webui/local.js",
     "web-ui/lock.js": "src/webui/lock.js", "web-ui/art.svg": "src/webui/art.svg", "web-ui/font/OFL.txt": "src/webui/font/OFL.txt"}.items()}
 files["web-ui/font/google-sans-flex.woff2"] = Path("src/webui/font/google-sans-flex.woff2").read_bytes()
-files["web-ui/viewer.js"] = Path("build/viewer.js").read_bytes()
+for name in ("viewer.js", "chromebook.js"):
+    files[f"web-ui/{name}"] = Path("build", name).read_bytes()
 files["netfilter.dylib"] = Path("build/netfilter.dylib").read_bytes()
 for name in ("aemu.py", "server.py", "updates.py"):
     Path("build", name).write_bytes(files[name])
@@ -62,5 +65,6 @@ sed '/^__AEMU_PAYLOAD__$/q' dist/setup-android-emu-macos.sh | bash -n
 python3 -I -m py_compile build/aemu.py build/server.py build/updates.py
 for f in app common local lock; do node --check "src/webui/$f.js"; done
 node --check build/viewer.js
+node --input-type=module --check < build/chromebook.js
 echo "Built dist/setup-android-emu-macos.sh, version $VERSION ($(wc -c < dist/setup-android-emu-macos.sh | tr -d ' ') bytes)"
 shasum -a 256 dist/setup-android-emu-macos.sh

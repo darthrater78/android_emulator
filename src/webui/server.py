@@ -1010,7 +1010,7 @@ def relay(client: socket.socket, upstream: socket.socket, allowed: Callable[[], 
 CSP_APP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; "
            "connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; "
            "form-action 'self'; frame-ancestors 'none'")
-STATIC = {"/app.js": "app.js", "/viewer.js": "viewer.js"}
+STATIC = {"/app.js": "app.js", "/viewer.js": "viewer.js", "/chromebook.js": "chromebook.js"}
 PUBLIC = {"/app.css": ("app.css", "text/css"), "/common.js": ("common.js", "text/javascript"), "/local.js": ("local.js", "text/javascript"),
           "/lock.js": ("lock.js", "text/javascript"), "/art.svg": ("art.svg", "image/svg+xml"),
           "/font.woff2": ("font/google-sans-flex.woff2", "font/woff2")}   # hold nothing private
@@ -1264,7 +1264,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, snapshot)
 
     GET_ROUTES: dict[str, Any] = {
-        "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/scrcpy-server": get_scrcpy_server,
+        "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/chromebook.js": get_static, "/scrcpy-server": get_scrcpy_server,
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs,
         "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
     }
@@ -1686,11 +1686,16 @@ once, for 15 minutes:</p><p><code>"$HOME/Library/Application Support/android-emu
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key:
             return self.send(400, {"error": "Bad request"})
-        if path != "/ws/adb":
+        name = path.removeprefix("/ws/screen/")
+        if path == "/ws/adb":
+            target = ADB_SOCKET
+        elif name != path and NAME_RE.match(name):
+            target = str(RUN_DIR / f"screen-{name}.sock")   # a Chromebook's screen
+        else:
             return self.send(404, {"error": "Not found"})
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            upstream.connect(ADB_SOCKET)
+            upstream.connect(target)
         except OSError as e:
             upstream.close()
             return self.send(502, {"error": f"Couldn't reach the devices: {e}"})
