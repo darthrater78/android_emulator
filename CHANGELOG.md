@@ -2,6 +2,29 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [2026.12.22-2] - 2026-12-22
+
+### Added
+- **Snapshots and clones for Chromebooks:** save one as it is and go back to it in seconds, also after a reset, or make a second one from it.
+- **Install an app from an APK file** on a phone, tablet or Android desktop: under Controls, or drop the file on its screen. Apps that come in several APK files work too.
+- **An app to double-click, Android emulator manager:** it starts the manager if it isn't running and opens settings and troubleshooting, without Terminal. It is in the Applications folder of your home folder, with a shortcut on the Desktop if you like.
+- **Choose whether the manager starts when you log in to the Mac,** when you set the first password or later on the Mac's own page. Until now it always did, and that stays the default.
+- **A new version is easier to notice:** a banner on the page, and one notification on the Mac, which you can turn off in Settings. Updates still never install by themselves.
+- **Rename a device,** under Manage. Its apps, data, snapshots and settings stay. A running device restarts.
+
+### Changed
+- Each device in the list has a picture of its own type: phone, tablet, Android desktop or Chromebook. The Chromebook also has a colour of its own.
+
+### Fixed
+- **Offline** now also stops a Chromebook from looking up the name that belongs to an address. Its other lookups were already blocked.
+- **Break-glass access** and the new app open the page only if it is this manager's own. Another account on the same Mac could otherwise have put a page of its own in its place while the manager was off.
+- A new device no longer takes over the snapshots of a removed Chromebook with the same name. Names this app needs for itself, such as `manager`, are refused.
+- An update of this app no longer stops halfway if something else is running or the internet fails: it waits its turn, or leaves the version you have.
+- Restoring a snapshot changes everything or nothing. If it failed halfway, for example with a full disk, a device could start with old settings and restored data. A snapshot that fails no longer keeps its name and space.
+- The very first start of a new Chromebook could fail without a reason. It now tries again, and its log says what went wrong.
+- After **Launcher** on a Chromebook, you can type to search right away. Until now you had to click its screen first.
+- Long device names no longer stick out of the list in a narrow window.
+
 ## [2026.12.22] - 2026-12-22
 
 ### Added

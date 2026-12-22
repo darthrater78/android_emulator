@@ -46,7 +46,7 @@ export function start(container, opts) {
     const detach = attachKeys(container, rfb);
     let connected = false, stopped = false;
     const handle = {
-      press(name) { if (name === "launcher") chord(rfb, [LAUNCHER]); },
+      press(name) { if (name === "launcher") { chord(rfb, [LAUNCHER]); rfb.focus(); } },   // so that typing searches in it
       async stop() { stopped = true; detach(); rfb.disconnect(); container.replaceChildren(); },
     };
     rfb.addEventListener("connect", () => {

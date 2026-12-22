@@ -2,6 +2,7 @@
 "use strict";
 
 let selected = localStorage.getItem("aemu.selected") || "";
+let renamed = null;               // {from, to} until the list shows the new name
 let viewer = null;                 // { name, handle } of the running screen
 let panelOpen = localStorage.getItem("aemu.panel") === null ? innerWidth > 1100 : localStorage.getItem("aemu.panel") === "1";
 
@@ -20,16 +21,36 @@ function viewKey(inst) {
 
 function render(force = false) {
   const insts = S.instances || [];
+  if (renamed && insts.some((i) => i.name === renamed.to)) {   // it stays the one on screen, and keeps what this browser knows of it
+    const display = localStorage.getItem(`aemu.disp.${renamed.from}`);
+    if (display) { localStorage.setItem(`aemu.disp.${renamed.to}`, display); localStorage.removeItem(`aemu.disp.${renamed.from}`); }
+    if (selected === renamed.from) { selected = renamed.to; localStorage.setItem("aemu.selected", selected); }
+    renamed = null;
+  }
   if (!insts.find((i) => i.name === selected)) selected = insts[0]?.name || "";
   renderSidebar(insts);
   renderJobBanner();
   renderRescueNote();
+  renderUpdateNote();
   const inst = insts.find((i) => i.name === selected);
   document.body.dataset.net = profileOf(inst || {})[0];
   const key = viewKey(inst);
   if (!force && key === lastViewKey) return;
   lastViewKey = key;
   renderDevice(inst);
+}
+
+// A new version of this app, until it is installed or put off. "Later" is remembered in this browser, for that version.
+let updateNote = null;
+function renderUpdateNote() {
+  const version = S.updates?.version, n = $("#update-note"), show = version && !busy() && localStorage.getItem("aemu.later") !== version ? version : "";
+  if (show === updateNote) return;
+  updateNote = show;
+  n.hidden = !show;
+  if (!show) return;
+  n.replaceChildren(el("p", {}, `Version ${version} is available.`),
+    btn("What's new", () => updatesDialog()), btn("Update…", () => updateAppDialog(version), "btn btn-primary"),
+    btn("Later", () => { localStorage.setItem("aemu.later", version); renderUpdateNote(); }));
 }
 
 // Whoever signs in learns that someone used break-glass access on the Mac (aemu --break-glass).
@@ -41,6 +62,8 @@ function renderRescueNote() {
     log.map((x) => `${x.what} (${new Date(x.t * 1000).toLocaleString()})`).join(", "), ". If that wasn't you, change the password under Account."),
   btn("Dismiss", async () => { try { await api("/api/rescue-seen", {}); } catch (e) { toast(e.message); } refresh(); }, "btn btn-quiet"));
 }
+
+const TYPE_NAME = { phone: "Phone", tablet: "Tablet", desktop: "Android desktop", chromebook: "ChromeOS (virtual Chromebook)" };
 
 // Line icons, 20 x 20. Everything icon-only also has a label.
 const ICONS = {
@@ -57,15 +80,18 @@ function icon(name) {
   return svg;
 }
 
+let devicesKey = "", linksKey = "";   // drawn again only when they change, so the keyboard and a hover text keep their place
 function renderSidebar(insts) {
-  $("#devices").replaceChildren(...(insts.length ? insts.map((i) => {
+  const key = JSON.stringify([selected, insts.map((i) => [i.name, i.type, i.state, i.profile])]);
+  if (key !== devicesKey) $("#devices").replaceChildren(...(insts.length ? insts.map((i) => {
     const away = i.state === "active" && i.profile && i.profile !== "home";
     return el("li", {}, el("button", {
-      class: "device", type: "button", "aria-current": i.name === selected ? "true" : "false",
+      class: "device", type: "button", title: `${i.name}: ${TYPE_NAME[i.type]}`, "aria-current": i.name === selected ? "true" : "false",
       onclick: () => { selected = i.name; retries = 0; viewerFailed = null; localStorage.setItem("aemu.selected", selected); render(); },
-    }, art("wall", `thumb device-${i.type}${i.state === "active" ? "" : " off"}`), el("span", { class: "device-text" }, el("strong", {}, i.name),
+    }, art(`device-${i.type}`, `thumb device-${i.type}${i.state === "active" ? "" : " off"}`), el("span", { class: "device-text" }, el("strong", {}, i.name),
       el("span", { class: `small ${away ? "st-busy" : stClass(i.state)}` }, (STATE_TEXT[i.state] || i.state) + (away ? `, ${profileOf(i)[1].toLowerCase()}` : "")))));
   }) : [el("li", { class: "muted small" }, "No devices yet.")]));
+  devicesKey = key;
   const h = S.host || {}, m = S.manager || {};
   $("#host").replaceChildren(
     el("span", {}, `Memory, ${gb(h.ram_avail_mb)} of ${gb(h.ram_total_mb)} free`),
@@ -73,8 +99,9 @@ function renderSidebar(insts) {
     el("span", {}, `Disk, ${gb(h.disk_free_mb)} of ${gb(h.disk_total_mb)} free`));
   const repo = safeGithubUrl(m.repo);
   const notes = repo && safeGithubUrl(`${repo.replace(/\/$/, "")}/releases/tag/v${encodeURIComponent(m.version || "")}`);
-  $("#links").replaceChildren(...[repo ? el("a", { href: repo, target: "_blank", rel: "noopener" }, "GitHub") : null,
+  if (linksKey !== `${repo} ${m.version}`) $("#links").replaceChildren(...[repo ? el("a", { href: repo, target: "_blank", rel: "noopener" }, "GitHub") : null,
     notes ? el("a", { href: notes, target: "_blank", rel: "noopener" }, `Release notes v${m.version}`) : `v${m.version || "?"}`].filter(Boolean));
+  linksKey = `${repo} ${m.version}`;
   $("#btn-add").disabled = busy();
   const avail = S.updates?.available || 0;
   $("#btn-updates").replaceChildren(...(avail > 0 ? [el("span", { class: "dot", "aria-hidden": "true" }), `Updates (${avail})`] : ["Updates"]));
@@ -146,6 +173,7 @@ function controlsTab(inst, running, dis) {
       el("p", { class: "muted small" }, "Copy and paste work between this browser and the Chromebook while you use its screen.")];
   }
   return [
+    group("Apps", openRow("Install an app", null, () => apkDialog(inst), { hint: "From an APK file, or drop one on the screen" })),
     group("Screen",
       inst.type === "desktop" ? null : doRow("Rotate", deviceAction(inst, "rotate"), "Turns it a quarter, or back"),
       openRow("Size and resolution", null, () => displayDialog(inst)),
@@ -157,11 +185,15 @@ function controlsTab(inst, running, dis) {
     inst.type === "desktop" ? group("Chrome", openRow("Extensions", null, () => extensionDialog(inst), { disabled: dis, hint: "Add one, or lock it in place" })) : null];
 }
 
+const copiesGroup = (inst, dis) => group("Backups and copies",
+  openRow("Snapshots", String((inst.snapshots || []).length || "None"), () => snapshotsDialog(inst), { disabled: dis, hint: "Save this state, or go back to one" }),
+  openRow("Clone", null, () => cloneDialog(inst), { disabled: dis, hint: "Make a second device from this one" }));
+
 function manageTab(inst, dis) {
-  const snaps = inst.snapshots || [];
   if (isChromebook(inst)) {
     const n = inst.linux_updates, off = dis || inst.state !== "active", first = inst.state === "active" ? null : "Start the Chromebook to update it";
     return [
+      nameGroup(inst, dis),
       group("Updates",
         openRow("Linux updates", n ? `${n} waiting` : n === 0 ? "None" : null, () => bookUpdateDialog(inst, "linux"), { disabled: off, hint: first || "Security updates install by themselves" }),
         openRow("ChromeOS", inst.chromeos_new ? "Update" : null, () => bookUpdateDialog(inst, "chromeos"), { disabled: off, hint: inst.chromeos_new ? `${inst.chromeos.replace("ChromeOS ", "")}, a newer tested one is out` : inst.chromeos })),
@@ -169,19 +201,19 @@ function manageTab(inst, dis) {
       group("Hardware", openRow("Memory and cores", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores` })),
       group("Starting",
         switchRow("Start with this Mac", inst.autostart, deviceAction(inst, "autostart", { on: !inst.autostart }), "Off: only when you press Start")),
+      copiesGroup(inst, dis),
       group("Start over",
         openRow("Reset", null, () => resetDialog(inst), { disabled: dis, danger: true, hint: "Erases its files, settings and extensions" }),
         openRow("Remove", null, () => removeDialog(inst), { disabled: dis, danger: true, hint: "Takes the Chromebook off the list" }))];
   }
   return [
+    nameGroup(inst, dis),
     group("Android and hardware",
       openRow("Android version", null, () => upgradeDialog(inst), { disabled: dis, hint: inst.android }),
       openRow("Cores and storage", null, () => editDialog(inst), { disabled: dis, hint: `${inst.cores ?? 4} cores, ${inst.size_gb} GB` })),
     group("Starting",
       switchRow("Start with this Mac", inst.autostart, deviceAction(inst, "autostart", { on: !inst.autostart }), "Off: only when you press Start")),
-    group("Backups and copies",
-      openRow("Snapshots", snaps.length ? String(snaps.length) : "None", () => snapshotsDialog(inst), { disabled: dis, hint: "Save this state, or go back to one" }),
-      openRow("Clone", null, () => cloneDialog(inst), { disabled: dis, hint: "Make a second device from this one" })),
+    copiesGroup(inst, dis),
     group("Start over",
       openRow("Factory reset", null, () => resetDialog(inst), { disabled: dis, danger: true, hint: "Erases its apps, sign-ins and settings" }),
       openRow("Remove", null, () => removeDialog(inst), { disabled: dis, danger: true, hint: "Takes the device off the list" }))];
@@ -372,7 +404,7 @@ function snapshotsDialog(inst) {
       el("span", { class: "grow" }, s.name, " ", el("span", { class: "mono small muted" }, `${s.created} · ${s.android}`)),
       btn("Restore", () => restoreDialog(inst, s)), btn("Delete", () => remove(s), "btn btn-danger")))) : el("p", { class: "muted" }, "No snapshots yet."),
     field("New snapshot", el("input", { name: "snapshot", placeholder: "date and time", pattern: "[a-z0-9][a-z0-9\\-]{0,30}" }),
-      "Saves apps, data and settings as they are now. A running device stops for a moment and starts again."),
+      `Saves ${isChromebook(inst) ? "files, settings, website sign-ins, extensions and ChromeOS itself" : "apps, data and settings"} as they are now. A running device stops for a moment and starts again.`),
   ], "Take snapshot", (f) => doAction({ action: "snapshot", name: inst.name, snapshot: f.get("snapshot") }));
 }
 
@@ -389,14 +421,64 @@ function restoreDialog(inst, s) {
 function cloneDialog(inst) {
   dialog(`Clone ${inst.name}`, [
     field("Name", el("input", { name: "new_name", placeholder: "automatic", pattern: "[a-z0-9][a-z0-9\\-]{0,30}" }), "Lowercase letters, digits and dashes. Leave empty for the next free name."),
-    el("p", { class: "hint" }, "Copies apps, data, settings and sign-ins, then starts the copy. A running device stops for a moment first. To Google and to apps, both look like the same device."),
+    el("p", { class: "hint" }, isChromebook(inst) ? "Copies its files, settings, extensions and sign-ins to websites, then starts the copy. A running Chromebook stops for a moment first." : "Copies apps, data, settings and sign-ins, then starts the copy. A running device stops for a moment first. To Google and to apps, both look like the same device."),
   ], "Clone", (f) => doAction({ action: "clone", name: inst.name, new_name: f.get("new_name") }));
 }
 
+// The files go from this browser straight to the device, so it has to be running.
+function apkDialog(inst, dropped) {
+  const files = el("input", { type: "file", accept: ".apk,.xapk,.apks,.apkm", multiple: true, required: !dropped }), bar = el("progress", { class: "meter", max: 1, value: 0, hidden: true, "aria-label": "Sent to the device" });
+  const say = el("p", { class: "hint", role: "status" }, "Only install apps from someone you trust. An app that comes in several APK files: choose all of them.");
+  dialog(`Install an app on ${inst.name}`, [
+    dropped ? el("p", {}, dropped.map((f) => f.name).join(", ")) : field("APK file", files), bar, say,
+  ], "Install", async () => {
+    const send = $("#dlg button[type=submit]");
+    send.disabled = true;
+    bar.hidden = false;
+    const cancel = new AbortController();   // closing the window stops it
+    $("#dlg").addEventListener("close", () => cancel.abort(new Error("Cancelled.")), { once: true });
+    try {
+      await window.AemuVideo.installApk(dropped || [...files.files], { serial: inst.serial, signal: cancel.signal, onProgress: (x) => {
+        bar.value = x;
+        const now = x < 1 ? `Sending it to ${inst.name}: ${Math.floor(x * 100)}%` : "Android is installing it…";
+        if (say.textContent !== now) say.textContent = now;   // read out once
+      } });
+    } catch (e) { bar.hidden = true; say.textContent = ""; send.disabled = false; throw e; }
+    toast(`Installed on ${inst.name}. You find it among its apps.`);
+  });
+}
+
+// An APK dropped on the page goes to the device on screen.
+const dropTarget = () => (S?.instances || []).find((i) => i.name === selected && i.state === "active" && !isChromebook(i));
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+$("#device-view").addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); const to = dropTarget(); e.dataTransfer.dropEffect = to ? "copy" : "none"; e.currentTarget.classList.toggle("drop", Boolean(to)); });
+$("#device-view").addEventListener("dragleave", (e) => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("drop"); });
+$("#device-view").addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.currentTarget.classList.remove("drop");
+  const to = dropTarget(), files = [...e.dataTransfer.files];
+  if (to && files.length) apkDialog(to, files);
+});
+
+function renameDialog(inst) {
+  dialog(`Rename ${inst.name}`, [
+    field("New name", el("input", { name: "new_name", value: inst.name, required: true, maxlength: 31, pattern: "[a-z0-9][a-z0-9\\-]{0,30}" }), "Lowercase letters, digits and dashes."),
+    el("p", { class: "hint" }, `Its ${isChromebook(inst) ? "files, settings and extensions" : "apps, data and snapshots"} stay.${inst.state === "active" || inst.state === "activating" ? " It restarts, so save your work in it first." : ""}`),
+  ], "Rename", async (f) => {
+    const to = f.get("new_name").trim();
+    if (to === inst.name) return;
+    if (S.instances.some((i) => i.name === to)) throw new Error(`There is already a device named ${to}.`);
+    renamed = { from: inst.name, to };
+    if (!await doAction({ action: "rename", name: inst.name, new_name: to })) renamed = null;
+  });
+}
+const nameGroup = (inst, dis) => group("Name", openRow("Rename", null, () => renameDialog(inst), { disabled: dis, hint: inst.name }));
+
 function typeDialog() {
-  const kinds = [["phone", "Phone", "A Pixel-size screen, with the Play Store"], ["tablet", "Tablet", "A large touch screen, with the Play Store"],
-    ["desktop", "Android desktop", "Windows, a shelf and a mouse, with the Play Store"],
-    ["chromebook", "ChromeOS (virtual Chromebook)", "Not a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, with extensions. No Play Store"]];
+  const kinds = [["phone", TYPE_NAME.phone, "A Pixel-size screen, with the Play Store"], ["tablet", TYPE_NAME.tablet, "A large touch screen, with the Play Store"],
+    ["desktop", TYPE_NAME.desktop, "Windows, a shelf and a mouse, with the Play Store"],
+    ["chromebook", TYPE_NAME.chromebook, "Not a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, with extensions. No Play Store"]];
   dialog("Add a device", [el("div", { class: "choices" }, kinds.map(([type, name, text]) => el("button", { class: "device", type: "button", onclick: () => (type === "chromebook" ? addChromebookDialog() : addDialog(type)) },
     icon(type), el("span", { class: "device-text" }, el("strong", {}, name), el("span", { class: "small muted" }, text)))))], null, null);
 }

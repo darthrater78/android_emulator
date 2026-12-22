@@ -76,6 +76,11 @@ function renderShut(e) {
   $("#local").replaceChildren(part("One restart needed", el("p", {}, `Restart ${names} to open this page. Its apps and data stay; anything open in it closes.`), el("div", {}, b)));
 }
 
+const loginOffDialog = () => dialog("Don't start at login", [
+  el("p", {}, "After the next restart of the Mac, this page isn't there, not from other computers either, until someone opens Android emulator manager on this Mac: from the Desktop shortcut, Spotlight, or the Applications folder of your home folder."),
+  el("p", { class: "hint" }, "Nothing stops now."),
+], "Don't start at login", () => doAction({ action: "login", on: false }));
+
 // Rebuilt only when something it shows changed, and never under someone's typing.
 function render() {
   renderJobBanner();
@@ -90,6 +95,10 @@ function render() {
     part("Devices", insts.length ? el("ul", { class: "local-devices" }, insts.map(deviceRow)) : el("p", { class: "muted" }, "No devices yet. Add one on the devices page."),
       el("p", { class: "hint" }, "Screens, adding, snapshots, factory reset and removing are on the devices page, after sign-in.")),
     part("Settings", form("Save", settingsFields(), saveSettings)),
+    part("Starting with this Mac", el("p", {}, w.login === false ? "This page and the program behind it don't start by themselves." : "This page and the program behind it start when you log in to this Mac."),
+      el("div", { class: "row wrap" }, btn(w.login === false ? "Start at login" : "Don't start at login…", w.login === false ? () => doAction({ action: "login", on: true }) : loginOffDialog, "btn", { disabled: busy() }),
+        btn(w.shortcut ? "Remove the Desktop shortcut" : "Put a shortcut on the Desktop", () => doAction({ action: "shortcut", on: !w.shortcut }), "btn", { disabled: busy() })),
+      el("p", { class: "hint" }, "To start it yourself, open ", el("strong", {}, "Android emulator manager"), " from the Desktop, from Spotlight, or from the Applications folder of your home folder. It starts what isn't running and opens this page. Each device has its own setting for starting, in the list above.")),
     part("Address", form("Move the manager", [
       field("Reachable at", el("select", { name: "ip" }, ips.map((ip) => el("option", { value: ip, selected: ip === w.ip },
         ip === "127.0.0.1" ? "This Mac only" : (w.addresses || []).includes(ip) ? `${ip} and this Mac` : `${ip} (this Mac doesn't have this address now)`))),

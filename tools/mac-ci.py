@@ -39,8 +39,11 @@ FILTER_BUILD = ["clang", "-DCI_VM", "-arch", "arm64", "-mmacosx-version-min=13.0
                 "-install_name", "netfilter.dylib", "-lobjc", "-lresolv"]
 VMS_AT_ONCE = 2           # Apple allows no more
 JOB_MINUTES = 20
+SIGN_OFF = 20             # seconds a runner gets for that
 SILENT_POLLS = 10         # a VM that doesn't answer this often in a row is dead
 DESKTOP = 'launchctl print "gui/$(id -u)" >/dev/null 2>&1'
+# Lima's own mark, with this start's number: a copy may still hold the one of its clean VM.
+BOOTED = 'this="$(sed -n s/^LIMA_CIDATA_IID=//p /Volumes/cidata/lima.env)"; [ -n "$this" ] && [ "$(cat /var/run/lima-boot-done)" = "$this" ]'
 stop = threading.Event()  # set by a failure, a signal, or the end of the run
 
 
@@ -142,9 +145,12 @@ class Vm:
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         self.wait(mark.exists, 20, "the network filter isn't in")
         self.wait(lambda: self.run(DESKTOP, timeout=20).returncode == 0, 120, "no desktop session")
+        # Lima's start-up step sets the VM's DNS server to its own. On macOS 27 it is still at it when the desktop is there.
+        self.wait(lambda: self.run(BOOTED, timeout=20).returncode == 0, 120, "Lima's start-up step didn't end")
         # A copy starts with the time its clean VM was switched off, and would jump to the right one in the middle of a job.
-        if self.run(f"sudo date -u {time.strftime('%m%d%H%M%Y.%S', time.gmtime())}").returncode != 0:
-            raise Fail(f"{self.name}: its clock couldn't be set")
+        clock = self.run(f"sudo date -u {time.strftime('%m%d%H%M%Y.%S', time.gmtime())}")
+        if clock.returncode != 0:
+            raise Fail(f"{self.name}: its clock couldn't be set: {clock.stderr.strip()[:200]}")
         # The filter lets nothing ask through Lima's own DNS server, which would look names up on this Mac.
         # Set on every connection, since the first in the list isn't always the one in use. The network's own domain name
         # stays out of the VM, because its logs are public: a made-up one takes its place.
@@ -259,6 +265,9 @@ def follow(work: Path, run_id: int) -> str:
             run = gh(f"repos/{REPO}/actions/runs/{run_id}")
             refuse_others(run)
             if run["status"] == "completed":
+                if run["conclusion"] != "cancelled":   # GitHub says so a moment before the last runner has signed off
+                    for t in threads.values():
+                        t.join(SIGN_OFF)
                 break
             for job in gh(f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100")["jobs"]:
                 version = next((m.group(1) for m in map(label.match, job["labels"]) if m), None)

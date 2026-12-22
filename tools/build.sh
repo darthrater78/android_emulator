@@ -44,6 +44,7 @@ files = {name: stamped(path).encode("utf-8") for name, path in {
 files["web-ui/font/google-sans-flex.woff2"] = Path("src/webui/font/google-sans-flex.woff2").read_bytes()
 for name in ("viewer.js", "chromebook.js"):
     files[f"web-ui/{name}"] = Path("build", name).read_bytes()
+files["app.icns"] = Path("src/macos/app.icns").read_bytes()
 files["netfilter.dylib"] = Path("build/netfilter.dylib").read_bytes()
 for name in ("aemu.py", "server.py", "updates.py"):
     Path("build", name).write_bytes(files[name])

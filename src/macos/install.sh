@@ -47,17 +47,17 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
     t.extractall(sys.argv[1], filter="data")
 ' "$tmp/app" || die "Couldn't unpack the app files."
 [ -f "$tmp/app/aemu.py" ] && [ -f "$tmp/app/server.py" ] || die "The installer is incomplete."
+# 3. The manager's one dependency, exact wheels only. Before anything is replaced: without it, the version you have stays.
+echo "Installing the web manager's dependency (cryptography)..."
+"$PY" -I -m pip install --quiet --disable-pip-version-check --no-input --require-hashes --only-binary=:all: \
+  --no-deps -r "$tmp/app/requirements.txt" || die "Couldn't install cryptography (needs access to pypi.org)."
+
 rm -rf "$BASE/app.old"
 # Keeps the video helper, so the page works even if it can't be downloaded again now (its checksum is checked below).
 [ ! -f "$BASE/app/web-ui/scrcpy-server" ] || cp "$BASE/app/web-ui/scrcpy-server" "$tmp/app/web-ui/"
 [ ! -d "$BASE/app" ] || mv "$BASE/app" "$BASE/app.old"
 mv "$tmp/app" "$BASE/app"
 rm -rf "$BASE/app.old"
-
-# 3. The manager's one dependency, exact wheels only.
-echo "Installing the web manager's dependency (cryptography)..."
-"$PY" -I -m pip install --quiet --disable-pip-version-check --no-input --require-hashes --only-binary=:all: \
-  --no-deps -r "$BASE/app/requirements.txt" || die "Couldn't install cryptography (needs access to pypi.org)."
 
 # 4. The command the manager runs, then the real install.
 mkdir -p "$BASE/bin"

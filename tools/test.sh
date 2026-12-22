@@ -16,6 +16,7 @@ start chromebook node tests/chromebook.test.mjs
 start notes node tests/notes.test.mjs
 start ci bash tests/ci.test.sh
 start mac-ci "$py" tests/test_mac_ci.py
+start apk node tests/apk.test.mjs
 
 failed=0
 for t in "${pids[@]}"; do

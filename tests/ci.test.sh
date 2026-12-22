@@ -14,13 +14,13 @@ case "$2" in
   */artifacts\?name="$have"\&*) json="{\"artifacts\":[{\"expired\":$expired,\"workflow_run\":{\"id\":7,\"repository_id\":1,\"head_repository_id\":$fork}}]}" ;;
   */artifacts*) json='{"artifacts":[]}' ;;
   */runs/7) json="{\"conclusion\":\"$ended\",\"path\":\"$path\",\"head_sha\":\"$sha\"}" ;;
-  */runs/7/jobs*) json="{\"jobs\":[{\"name\":\"build\",\"conclusion\":\"success\"},{\"name\":\"install (macos-15)\",\"conclusion\":\"success\"},{\"name\":\"install (macos-26)\",\"conclusion\":\"$last\"}]}" ;;
+  */runs/7/jobs*) json="{\"jobs\":[{\"name\":\"build\",\"conclusion\":\"success\"},$older{\"name\":\"install (macos-26)\",\"conclusion\":\"$last\"}$more]}" ;;
 esac
 jq -r "$4" <<< "$json"
 G
 chmod +x "$tmp/bin/gh"
 commit() { git add -A && git commit -q -m x && git rev-parse HEAD; }
-fresh() { export have=none ended=success path=.github/workflows/ci.yml last=success fork=1 expired=false sha=${second:-none}; }
+fresh() { export have=none ended=success path=.github/workflows/ci.yml last=success fork=1 expired=false older='{"name":"install (macos-15)","conclusion":"success"},' more='' MAC_CI='' sha=${second:-none}; }
 value() { bash "$script" "${2:-}" 2>/dev/null | sed -n "s/^$1=//p"; }
 is() { [ "$2" = "$3" ] || { echo "FAIL $1: got '$2', expected '$3'"; exit 1; }; }
 
@@ -51,6 +51,17 @@ echo '#' >> .github/workflows/ci.yml; sixth=$(commit);  is "ci.yml changed" "$(v
 have=$(value artifact); sha=$sixth;                  is "tested with these versions" "$(value run)" 7
 printf '        os: [macos-15, macos-26, macos-27]\n' > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact)
 is "a version that wasn't tested" "$(value run) $(value code)" " true"
+real="$(cd "$(dirname "$script")/.." && pwd)/.github/workflows/ci.yml"   # one version runs only in the owner's VMs
+older=''; cp "$real" .github/workflows/ci.yml; sha=$(commit); have=$(value artifact)
+grep -q '"os":"macos-27"' .github/workflows/ci.yml || { echo "FAIL ci.yml names no version for the owner's VMs"; exit 1; }
+is "GitHub's Macs don't have it" "$(value run)" 7
+MAC_CI=own;                                          is "tested on GitHub's Macs, but it counts here" "$(value run) $(value code)" " true"
+more=',{"name":"install (macos-27)","conclusion":"success"}'; is "tested here" "$(value run) $(value code)" "7 false"
+more=',{"name":"install (macos-27)","conclusion":"skipped"}'; is "skipped here" "$(value run) $(value code)" " true"
+sed -E 's/"os":"macos-27"/"os": "macos-27"}, {"os": "macos-28"/' "$real" > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact)
+more=',{"name":"install (macos-28)","conclusion":"success"}'; is "one of two is missing" "$(value run) $(value code)" " true"
+grep -v ' include:' "$real" > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact); more=''
+is "no version for here to be found" "$(value run) $(value code)" " true"; MAC_CI=''
 echo x > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact); is "no versions to be found" "$(value run) $(value code)" " true"; fresh; have=$name
 git checkout -q "$second"; sha=$sixth;               is "right name, but from a commit with another ci.yml" "$(value run) $(value code)" " true"
 echo "all passed"
