@@ -18,15 +18,21 @@ hash_of() {
 # Runs from forks don't count: anyone can start one. The run's own commit must have these files too, this script and ci.yml
 # among them: a branch with another ci.yml could give anything this name.
 tested_run() {
-  local id ended path sha passed
+  local id ended path sha passed oses want
+  # Which jobs a full run has is up to ci.yml: "build", and "install" on each of these.
+  oses="$(sed -nE 's/^ +os: \[(.*)\]$/\1/p' .github/workflows/ci.yml)"
+  [ -n "$oses" ] || { echo "ci-changes: no macOS versions found in ci.yml" >&2; return 1; }
+  want="$(jq -cn --arg o "$oses" '["build"] + ($o | gsub(" "; "") | split(",") | map("install (\(.))")) | sort')"
   for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" --jq '.artifacts[]
       | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id'); do
     read -r ended path sha <<< "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.conclusion) \(.path) \(.head_sha)"')"
     [ "$ended $path" = "success .github/workflows/ci.yml" ] || continue
-    git cat-file -e "$sha^{commit}" 2>/dev/null && [ "$(hash_of "$sha")" = "$hash" ] || continue
-    passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion == "success") | .name
-      | select(. == "build" or . == "install (macos-15)" or . == "install (macos-26)")] | unique | length')
-    if [ "$passed" = 3 ]; then echo "$id"; return; fi
+    # A squashed or rebased pull request's own commit isn't in main's history.
+    git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$sha" 2>/dev/null || continue
+    [ "$(hash_of "$sha")" = "$hash" ] || continue
+    passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion == "success") | .name
+      | select(. == "build" or startswith("install ("))] | unique')"
+    if [ "$(jq -c sort <<< "$passed")" = "$want" ]; then echo "$id"; return; fi
   done
 }
 

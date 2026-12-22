@@ -26,6 +26,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       artifact: ${{ steps.diff.outputs.artifact }}
+      own_mac: ${{ vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref || github.ref_name, 'dependabot/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +42,7 @@ jobs:
     needs: changes
     # Also when "changes" failed: a skipped check counts as passed on a pull request.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ${{ (vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('aemu-macos-15-{0}', github.run_id) || 'macos-15' }}   # Apple silicon: the installer holds a small compiled library
+    runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-macos-15-{0}', github.run_id) || 'macos-15' }}   # Apple silicon: the installer holds a small compiled library
     timeout-minutes: 15
     steps:
       - name: Stop if "changes" failed
@@ -82,7 +83,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-    runs-on: ${{ (vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('aemu-{0}-{1}', matrix.os, github.run_id) || matrix.os }}
+    runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-{0}-{1}', matrix.os, github.run_id) || matrix.os }}
     timeout-minutes: 15
     permissions:
       actions: read

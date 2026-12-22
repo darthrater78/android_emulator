@@ -6,6 +6,7 @@ Use the antigravity skill for subagents. This is a standing rule, so never wait 
 - Always use the Neon orchestrator: pass `--model gemini-pro-orchestrator-neon` on every run. If it fails, fall back only to `gemini-4-neon-high`, and say so.
 - Raise every Antigravity failure right away, before going on: an error, an empty answer, a sign-in message, low quota, or another model than Neon. Say what failed and why, from its log (`~/.gemini/antigravity-cli/cli.log`), not only what the message says: "please sign in" can be a failed DNS lookup. Never quietly do the work another way.
 - Check its work before relying on it or reporting it: compare every claim with the code or data yourself, read every file it changed, and run the tests that cover them. A run that must not change anything is checked for that too.
+- Before a change to code or workflows is merged, have it do three separate reviews of that change: security, software quality and optimization. Fix what holds up, or let the user decide.
 - Report every Antigravity run to the user as a section of its own, as soon as it is checked, never in passing or only as a count: what it was asked, and each finding in plain words with what could have happened, your verdict (confirmed, corrected or rejected, and how you checked) and what was done about it. Include the findings you rejected or left alone.
 
 Raise errors when they happen: if a tool, check, job or service fails or behaves unexpectedly, tell the user then, with the cause and what it affects, even if there is a way around it.

@@ -28,15 +28,16 @@ create_vm() {
 minimumLimaVersion: 2.1.0
 base: ["template:_images/macos-${name#mac}"]
 user: {name: ci, comment: ci, home: /Users/ci}
-cpus: 6
-memory: 8GiB
+cpus: 4   # two run at a time, and the owner works on this Mac
+memory: 6GiB
 disk: 80GiB
 mounts: []
 ssh: {loadDotSSHPubKeys: false, forwardAgent: false}
 portForwards: [{guestIP: "0.0.0.0", guestPortRange: [1, 65535], proto: any, ignore: true}]
 video: {display: default}
 Y
-  url="$(sed -n 's/.*location: "\(.*ipsw\)"/\1/p' "$home/lima/share/lima/templates/_images/macos-${name#mac}.yaml")"
+  url="$(sed -nE 's/.*location: "?([^" ]*\.ipsw)"?.*/\1/p' "$home/lima/share/lima/templates/_images/macos-${name#mac}.yaml" | head -1)"
+  [ -n "$url" ] || { echo "ERROR: Lima $LIMA_VER names no macOS ${name#mac} to download" >&2; exit 1; }
   for try in 1 2 3 4 5 6; do
     curl -fsSI --max-time 10 -o /dev/null "$url" && break
     echo "ERROR: Apple's download server can't be reached (try $try of 6)" >&2; [ "$try" != 6 ] || exit 1; sleep 20
@@ -56,7 +57,7 @@ sudo softwareupdate --schedule off >/dev/null 2>&1 || true
 V
 echo "== Apple's command line tools"
 in_vm <<'V'
-set -e
+set -eo pipefail
 touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
 for try in 1 2 3 4 5 6; do
   label="$(softwareupdate -l 2>/tmp/su.err | sed -n 's/^\* Label: \(Command Line Tools.*\)/\1/p' | sort -V | tail -1)"
@@ -70,7 +71,6 @@ V
 echo "== a current Python, as on GitHub's Macs: the app's own, checked the same way"
 in_vm <<'V'
 set -e; cd /tmp
-PY_BUILD="3.13.18+20261215"
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
 PY_SHA256="d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8"
 curl -fsSL -o py.tgz "$PY_URL"; echo "$PY_SHA256  py.tgz" | shasum -a 256 -c -
@@ -101,11 +101,18 @@ curl -fsSL -o gh.zip "https://github.com/cli/cli/releases/download/v$GH_VER/gh_$
 printf '%s  runner.tgz\n%s  gh.zip\n' "$RUNNER_SHA256" "$GH_SHA256" | shasum -a 256 -c -
 rm -rf ~/runner gh_*; mkdir ~/runner; tar xzf runner.tgz -C ~/runner; unzip -q gh.zip
 sudo mkdir -p /usr/local/bin /opt/ci; sudo install -m 755 "gh_${GH_VER}_macOS_arm64/bin/gh" /usr/local/bin/gh; rm -rf runner.tgz gh.zip gh_*
+cat > /tmp/only-this-run <<'H'
+#!/bin/bash
+# The runner calls this before a job's first step. A job of any other run than the one this VM is for stops here.
+[ "$GITHUB_RUN_ID" = "$(cat "$HOME/only-run")" ] || { echo "this VM is for another run"; exit 1; }
+H
+sudo install -m 755 -o root -g wheel /tmp/only-this-run /opt/ci/only-this-run.sh; rm /tmp/only-this-run
+sudo mdutil -a -i off >/dev/null 2>&1 || true   # nobody searches in here
 sudo touch /opt/ci/throwaway   # tools/install-test.sh runs only where this is, or on GitHub's own Macs
 cat > /tmp/runner.plist <<'P'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>ci.runner</string><key>RunAtLoad</key><true/><key>ProcessType</key><string>Interactive</string>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+<key>EnvironmentVariables</key><dict><key>ACTIONS_RUNNER_HOOK_JOB_STARTED</key><string>/opt/ci/only-this-run.sh</string><key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
 <key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string>
 <string>cd ~/runner; jit="$(cat ~/jit)"; rm ~/jit; ./run.sh --jitconfig "$jit" &gt; ~/runner.log 2&gt;&amp;1; echo $? &gt; ~/runner.exit</string></array></dict></plist>
 P

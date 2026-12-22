@@ -142,6 +142,12 @@ static int f_getaddrinfo(const char *host, const char *service, const struct add
   if (host && !(hints && hints->ai_flags & AI_NUMERICHOST) && no_lookups()) return EAI_NONAME;
   return getaddrinfo(host, service, hints, res);
 }
+#ifdef CI_VM
+static int f_getnameinfo(const struct sockaddr *a, socklen_t n, char *host, socklen_t hl, char *serv, socklen_t sl, int fl) {
+  if (host && hl && !(fl & NI_NUMERICHOST)) return EAI_NONAME;
+  return getnameinfo(a, n, host, hl, serv, sl, fl);
+}
+#endif
 static int f_res_nsearch(res_state state, const char *name, int class, int type, u_char *answer, int len) {
   if (no_lookups()) { h_errno = NO_RECOVERY; return -1; }
   return res_nsearch(state, name, class, type, answer, len);
@@ -155,6 +161,9 @@ INTERPOSE(f_connectx, connectx);
 INTERPOSE(f_sendto, sendto);
 INTERPOSE(f_sendmsg, sendmsg);
 INTERPOSE(f_getaddrinfo, getaddrinfo);
+#ifdef CI_VM
+INTERPOSE(f_getnameinfo, getnameinfo);
+#endif
 INTERPOSE(f_res_nsearch, res_9_nsearch);
 
 // The emulator reopens its window several times while it starts, so minimizing it once isn't enough. Its windows are

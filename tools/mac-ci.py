@@ -7,18 +7,22 @@ The repository variable MAC_CI=own sends our own jobs here (ci.yml); without it 
 The repository is public, so:
   - a runner is online only while a job of this run waits for it, takes one job, and is gone. Its label holds the run's
     number, so no other run's job fits it;
-  - runs from forks, by Dependabot or on its branches are refused;
+  - runs from forks, by Dependabot or on its branches are refused. The VM too refuses a job of any other run, before its
+    first step (tools/mac-ci-setup.sh, only-this-run);
   - the VM shares nothing with this Mac and gets no credential but its one-job runner's. It can't reach this Mac or the
     home network, only the DNS servers this Mac uses: src/macos/netfilter.c, built with CI_VM, and checked from inside.
 Any failure stops everything, deletes the VMs and takes the runners off GitHub.
 """
 from __future__ import annotations
 
+import contextlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,6 +39,7 @@ FILTER_BUILD = ["clang", "-DCI_VM", "-arch", "arm64", "-mmacosx-version-min=13.0
                 "-install_name", "netfilter.dylib", "-lobjc", "-lresolv"]
 VMS_AT_ONCE = 2           # Apple allows no more
 JOB_MINUTES = 20
+SILENT_POLLS = 10         # a VM that doesn't answer this often in a row is dead
 DESKTOP = 'launchctl print "gui/$(id -u)" >/dev/null 2>&1'
 stop = threading.Event()  # set by a failure, a signal, or the end of the run
 
@@ -47,12 +52,23 @@ def say(msg: str) -> None:
     print(f"[mac-ci {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def command(args: list[str], timeout: int = 60, given: str = "", env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Out of reach of a Ctrl+C in the terminal, so that cleaning up isn't cut short. Too slow counts as failed (124)."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=given, env=env, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"no answer in {timeout} s")
+
+
 def gh(path: str, *args: str) -> Any:
     """GitHub's answer. A read is tried three times, and every miss is reported."""
     for left in (2, 1, 0):
-        p = subprocess.run(["gh", "api", path, *args], capture_output=True, text=True, timeout=60)
-        if p.returncode == 0:
-            return json.loads(p.stdout) if p.stdout.strip() else None
+        p = command(["gh", "api", path, *args])
+        try:
+            if p.returncode == 0:
+                return json.loads(p.stdout) if p.stdout.strip() else None
+        except ValueError:
+            p.stderr = "not JSON"
         say(f"ERROR: GitHub didn't answer {path.split('?')[0]}: {p.stderr.strip()[:200]}")
         if not left or "-X" in args:
             raise Fail("GitHub can't be asked, so nothing goes on")
@@ -66,8 +82,18 @@ def refuse_others(run: dict[str, Any]) -> None:
         raise Fail(f"run {run.get('id')} isn't one of our own CI runs")
 
 
+def remove_runner(runner: int) -> None:
+    """A runner is gone by itself after its job. One that never got a job, or was cut off, must not stay."""
+    for left in (2, 1, 0):
+        p = command(["gh", "api", "-X", "DELETE", f"repos/{REPO}/actions/runners/{runner}"])
+        if p.returncode == 0 or "HTTP 404" in p.stderr:
+            return
+        time.sleep(5 if left else 0)
+    say(f"ERROR: runner {runner} may still be on GitHub, remove it under Settings > Actions > Runners: {p.stderr.strip()[:200]}")
+
+
 def dns_servers() -> list[str]:
-    first = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=10).stdout.partition("resolver #2")[0]
+    first = command(["/usr/sbin/scutil", "--dns"]).stdout.partition("resolver #2")[0]
     found = [ip for ip in re.findall(r"nameserver\[\d+\] : ([0-9.]+)\s", first) if not ip.startswith("127.")][:4]
     if not found:
         raise Fail("this Mac has no DNS server a VM could use")
@@ -75,7 +101,7 @@ def dns_servers() -> list[str]:
 
 
 def router() -> str:
-    m = re.search(r"gateway: ([0-9.]+)", subprocess.run(["/sbin/route", "-n", "get", "default"], capture_output=True, text=True, timeout=10).stdout)
+    m = re.search(r"gateway: ([0-9.]+)", command(["/sbin/route", "-n", "get", "default"]).stdout)
     return m.group(1) if m else ""
 
 
@@ -88,11 +114,10 @@ class Vm:
         self.env = {**os.environ, "LIMA_HOME": str(HOME / "vm")}
 
     def lima(self, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([str(LIMA), "--tty=false", *args], env=self.env, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return command([str(LIMA), "--tty=false", *args], timeout, env=self.env)
 
-    def run(self, script: str, given: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([str(LIMA), "shell", "--workdir", "/", self.name, "bash", "-c", script], env=self.env, input=given or "",
-                              capture_output=True, text=True, timeout=timeout)
+    def run(self, script: str, given: str = "", timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        return command([str(LIMA), "shell", "--workdir", "/", self.name, "bash", "-c", script], timeout, given, self.env)
 
     def __enter__(self) -> Vm:
         try:
@@ -119,7 +144,7 @@ class Vm:
         self.run(f"""networksetup -listallnetworkservices | tail -n +2 | while read -r s; do
             sudo networksetup -setdnsservers "$s" {" ".join(dns)}; sudo networksetup -setsearchdomains "$s" invalid; done""")
         in_use = "scutil --dns | awk '/^resolver #2/{exit} /nameserver|search domain/{print $NF}' | paste -sd, -"
-        self.wait(lambda: self.run(in_use).stdout.strip() == ",".join(["invalid", *dns]), 30, "its DNS servers couldn't be set")
+        self.wait(lambda: self.run(in_use, timeout=10).stdout.strip() == ",".join(["invalid", *dns]), 30, "its DNS servers couldn't be set")
         self.check_isolation()
         say(f"{self.name}: macOS {self.version} is up, and cut off from this Mac and its network")
 
@@ -131,10 +156,18 @@ class Vm:
             time.sleep(0.5)
 
     def check_isolation(self) -> None:
-        closed = ["192.168.5.2 22", "192.168.5.2 8443", *(f"{ip} {port}" for ip in {router(), *dns_servers()} if ip for port in (22, 80, 443))]
-        tests = "; ".join(f"(nc -z -G 3 {to} 2>/dev/null && echo 'reached {to}') &" for to in closed).replace("&;", "&")
-        online = "for try in 1 2 3 4 5 6; do curl -sS -m 10 -o /dev/null https://api.github.com/zen && echo online && break; sleep 4; done"
-        p = self.run(f"{tests} wait; {online}", timeout=120)
+        """From inside: a service that listens on this Mac right now, its router and its own DNS server must not answer."""
+        with socket.create_server(("127.0.0.1", 0)) as here:
+            own = [ip for ip in {router(), *dns_servers()} if ip and ipaddress.ip_address(ip).is_private]
+            closed = [f"192.168.5.2 {here.getsockname()[1]}", "192.168.5.2 22", "192.168.5.2 8443", *(f"{ip} {port}" for ip in own for port in (22, 80, 443))]
+            tests = " ".join(f"(nc -z -G 3 {to} 2>/dev/null && echo 'reached {to}') &" for to in closed)
+            # Lima's own DNS server would look names up on this Mac, also those only this Mac knows (.local). It still passes
+            # addresses on to the DNS servers above, which the VM may ask itself.
+            me = command(["/usr/sbin/scutil", "--get", "LocalHostName"]).stdout.strip() or "localhost"
+            lima_dns = " ".join(f"(dig +time=2 +tries=1 +short @192.168.5.{n} {q} 2>/dev/null | grep -v '^;' | sed 's/^/Lima looked up /') &"
+                                for n in (2, 3) for q in ("github.com", f"{me}.local"))
+            online = "for try in 1 2 3 4 5 6; do curl -sS -m 10 -o /dev/null https://github.com/robots.txt && echo online && break; sleep 4; done"
+            p = self.run(f"{tests} {lima_dns} wait; {online}", timeout=120)
         for miss in p.stderr.strip().splitlines():
             say(f"ERROR: {self.name} didn't reach GitHub, trying again: {miss[:200]}")
         if p.returncode != 0 or p.stdout.strip() != "online":
@@ -144,43 +177,49 @@ class Vm:
         """Runs /opt/ci/runner.plist in the VM's desktop session, since there is no keychain over SSH. True: it ended well."""
         if self.run('launchctl bootstrap "gui/$(id -u)" /opt/ci/runner.plist').returncode != 0:
             raise Fail(f"{self.name}: the runner didn't start")
-        end = time.monotonic() + minutes * 60
+        end, silent = time.monotonic() + minutes * 60, 0
         while not stop.is_set() and time.monotonic() < end:
             p = self.run("cat ~/runner.exit 2>/dev/null; true", timeout=30)
             if p.stdout.strip():
                 return p.stdout.strip() == "0", self.run("tail -n 40 ~/runner.log").stdout
-            time.sleep(3)
-        return False, self.run("tail -n 40 ~/runner.log").stdout
+            silent = silent + 1 if p.returncode else 0
+            if silent >= SILENT_POLLS or self.child is None or self.child.poll() is not None:
+                raise Fail(f"{self.name} stopped answering: {p.stderr.strip()[:200]}")
+            time.sleep(2)
+        return False, "" if stop.is_set() else self.run("tail -n 40 ~/runner.log").stdout
 
     def __exit__(self, *_: object) -> None:
-        for args in (("stop", "-f", self.name), ("delete", "-f", self.name)):
-            try:
-                self.lima(*args)
-            except subprocess.SubprocessError as e:
-                say(f"ERROR: limactl {args[0]} {self.name}: {e}")
-        if self.child and self.child.poll() is None:
-            self.child.kill()
+        said = self.lima("stop", "-f", self.name)
+        if self.child and self.child.poll() is None:   # with everything it started
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):   # macOS says "not permitted" of one that just ended
+                os.killpg(self.child.pid, signal.SIGKILL)
+                self.child.wait(30)
+        said = self.lima("delete", "-f", self.name) or said
         if (HOME / "vm" / self.name).exists():
-            say(f"ERROR: {self.name} is still there: delete {HOME / 'vm' / self.name}")
+            say(f"ERROR: {self.name} is still there, delete {HOME / 'vm' / self.name}: {said.stderr.strip()[-300:]}")
         else:
             say(f"{self.name} is deleted")
 
 
 def one_job(work: Path, run_id: int, job_id: int, version: str) -> None:
-    with Vm(work, version, f"job-{job_id}") as vm:
-        refuse_others(gh(f"repos/{REPO}/actions/runs/{run_id}"))
-        made = gh(f"repos/{REPO}/actions/runners/generate-jitconfig", "-X", "POST", "-f", f"name={vm.name}-{int(time.time())}", "-F", "runner_group_id=1",
-                  "-f", f"labels[]=aemu-macos-{version}-{run_id}", "-f", "work_folder=_work")
-        try:
-            if vm.run("umask 077; cat > ~/jit", made["encoded_jit_config"]).returncode != 0:
+    runner = None
+    try:
+        with Vm(work, version, f"job-{job_id}") as vm:
+            refuse_others(gh(f"repos/{REPO}/actions/runs/{run_id}"))
+            if stop.is_set() or gh(f"repos/{REPO}/actions/jobs/{job_id}")["status"] != "queued":
+                return say(f"{vm.name} isn't needed any more")
+            made = gh(f"repos/{REPO}/actions/runners/generate-jitconfig", "-X", "POST", "-f", f"name={vm.name}-{int(time.time())}", "-F", "runner_group_id=1",
+                      "-f", f"labels[]=aemu-macos-{version}-{run_id}", "-f", "work_folder=_work")
+            runner = made["runner"]["id"]
+            if vm.run(f"umask 077; echo {run_id} > ~/only-run; cat > ~/jit", made["encoded_jit_config"]).returncode != 0:
                 raise Fail(f"{vm.name}: its runner couldn't be set up")
             say(f"{vm.name} is online for one job")
             well, log = vm.in_desktop()
             if not well and not stop.is_set():
                 raise Fail(f"{vm.name}: the runner failed or took over {JOB_MINUTES} minutes:\n{log}")
-        finally:
-            # Gone by itself after its job. If it never got one, it must not stay.
-            subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{REPO}/actions/runners/{made['runner']['id']}"], capture_output=True, timeout=60)
+    finally:
+        if runner:   # after its VM is gone: GitHub doesn't let go of a runner at work
+            remove_runner(runner)
 
 
 def build_filter(work: Path) -> None:
@@ -205,9 +244,13 @@ def follow(work: Path, run_id: int) -> str:
             run = gh(f"repos/{REPO}/actions/runs/{run_id}")
             refuse_others(run)
             if run["status"] == "completed":
-                return str(run["conclusion"])
+                break
             for job in gh(f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100")["jobs"]:
                 version = next((m.group(1) for m in map(label.match, job["labels"]) if m), None)
+                if not version and any(x.startswith("aemu-") for x in job["labels"]):
+                    raise Fail(f"no VM fits {job['labels']}: ci.yml and this script don't agree")
+                if stop.is_set():
+                    break
                 if version and job["status"] == "queued" and job["id"] not in threads and sum(t.is_alive() for t in threads.values()) < VMS_AT_ONCE:
                     threads[job["id"]] = threading.Thread(target=work_on, args=(job["id"], version))
                     threads[job["id"]].start()
@@ -216,7 +259,11 @@ def follow(work: Path, run_id: int) -> str:
         stop.set()
         for t in threads.values():
             t.join()
-    raise failures[0] if failures else Fail("stopped")
+    if failures:
+        raise failures[0]
+    if run["status"] != "completed":
+        raise Fail("stopped")
+    return str(run["conclusion"])
 
 
 def main() -> int:

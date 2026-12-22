@@ -24,7 +24,7 @@ fresh() { export have=none ended=success path=.github/workflows/ci.yml last=succ
 value() { bash "$script" "${2:-}" 2>/dev/null | sed -n "s/^$1=//p"; }
 is() { [ "$2" = "$3" ] || { echo "FAIL $1: got '$2', expected '$3'"; exit 1; }; }
 
-git init -q; mkdir -p src docs .github/workflows; echo a > src/a; echo a > README.md; echo a > .github/workflows/ci.yml; echo a > .github/workflows/codeql.yml
+git init -q; mkdir -p src docs .github/workflows; echo a > src/a; echo a > README.md; printf '        os: [macos-15, macos-26]\n' > .github/workflows/ci.yml; echo a > .github/workflows/codeql.yml
 first=$(commit); fresh
 is "new files" "$(value code)" true
 is "unknown base" "$(value code 1234567890123456789012345678901234567890)" true
@@ -47,6 +47,10 @@ have=down;                 is "GitHub doesn't answer" "$(value run) $(value code
 echo b > src/a; third=$(commit);                     is "code changed" "$(value run) $(value code "$second")" " true"
 git mv src/a src/b; fourth=$(commit);                is "file renamed" "$(value code "$third")" true
 chmod +x src/b; fifth=$(commit);                     is "file mode" "$(value code "$fourth")" true
-echo b > .github/workflows/ci.yml; sixth=$(commit);  is "ci.yml changed" "$(value code "$fifth")" true
+echo '#' >> .github/workflows/ci.yml; sixth=$(commit);  is "ci.yml changed" "$(value code "$fifth")" true
+have=$(value artifact); sha=$sixth;                  is "tested with these versions" "$(value run)" 7
+printf '        os: [macos-15, macos-26, macos-27]\n' > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact)
+is "a version that wasn't tested" "$(value run) $(value code)" " true"
+echo x > .github/workflows/ci.yml; sha=$(commit); have=$(value artifact); is "no versions to be found" "$(value run) $(value code)" " true"; fresh; have=$name
 git checkout -q "$second"; sha=$sixth;               is "right name, but from a commit with another ci.yml" "$(value run) $(value code)" " true"
 echo "all passed"
