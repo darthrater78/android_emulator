@@ -14,6 +14,7 @@ start macos "$py" tests/test_macos.py
 start input node tests/input.test.mjs
 start chromebook node tests/chromebook.test.mjs
 start notes node tests/notes.test.mjs
+start ci bash tests/ci.test.sh
 
 failed=0
 for t in "${pids[@]}"; do

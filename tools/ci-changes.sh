@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
-# Outputs code=false only if every file changed since $1 is docs/screenshots; unsure runs all.
+# Mac runners are scarce, so the same files never need them twice. Prints, for GITHUB_OUTPUT:
+#   artifact=  the installer's name in CI, with a hash of every file that can change it or its tests
+#   run=       a CI run of this repository's own that built, tested and installed exactly those files; empty if none
+#   code=      false if there is such a run, or if none of those files changed since commit $1; unsure is always true
+# Not counted: docs, pictures, the license and workflows other than ci.yml.
 set -euo pipefail
 base="${1:-}"
-all() { echo "ci-changes: $1, running everything" >&2; echo "code=true"; exit 0; }
-[ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] || all "no base"
-git cat-file -e "$base^{commit}" 2>/dev/null || all "base $base not in clone"
-changed=$(git diff --name-only "$base" HEAD)
-[ -n "$changed" ] || all "empty diff"
-while IFS= read -r f; do
-  case "$f" in
-    *.md | docs/* | LICENSE | *.png | *.jpg | *.jpeg | *.gif | *.webp) ;;
-    *) all "$f is not docs" ;;
-  esac
-done <<< "$changed"
-echo "code=false"
+
+hash_of() {
+  git ls-tree -r "$1" | awk -F '\t' '
+    $2 == ".github/workflows/ci.yml" { print; next }
+    $2 ~ /^(docs|\.github)\// || $2 ~ /\.(md|png|jpg|jpeg|gif|webp)$/ || $2 == "LICENSE" { next }
+    { print }' | shasum -a 256 | cut -c1-32
+}
+
+# Runs from forks don't count: anyone can start one.
+tested_run() {
+  local id passed
+  for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" --jq '.artifacts[]
+      | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id'); do
+    [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.conclusion) \(.path)"')" = "success .github/workflows/ci.yml" ] || continue
+    passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion == "success") | .name
+      | select(. == "build" or . == "install (macos-15)" or . == "install (macos-26)")] | unique | length')
+    if [ "$passed" = 3 ]; then echo "$id"; return; fi
+  done
+}
+
+hash=$(hash_of HEAD)
+artifact="setup-android-emu-macos-$hash"
+run=$(tested_run) || run=""
+code=true
+if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+  echo "ci-changes: started by hand, running everything" >&2
+elif [ -n "$run" ]; then
+  echo "ci-changes: run $run already tested these files" >&2; code=false
+elif [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null && [ "$(hash_of "$base")" = "$hash" ]; then
+  echo "ci-changes: only docs or other workflows changed" >&2; code=false
+else
+  echo "ci-changes: these files are new, running everything" >&2
+fi
+printf 'artifact=%s\nrun=%s\ncode=%s\n' "$artifact" "$run" "$code"

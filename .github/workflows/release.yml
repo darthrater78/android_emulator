@@ -15,12 +15,13 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
     permissions:
       actions: read
       contents: read
     outputs:
       ci_run: ${{ steps.ci.outputs.run }}
+      artifact: ${{ steps.ci.outputs.artifact }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,83 +54,22 @@ jobs:
             exit 1
           fi
 
-      - name: Require a CI run that really built and installed this commit
+      - name: Find the CI run that built, tested and installed exactly these files
         id: ci
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          deadline=$(( $(date +%s) + 1800 ))
-          while true; do
-            runs=$(gh api \
-              "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
-              --jq '.workflow_runs[] | "\(.status) \(.conclusion) \(.id)"')
-
-            if [ -z "$runs" ]; then
-              echo "::error::CI has never run for ${SHA}, so nothing has tested this commit."
-              exit 1
-            fi
-
-            # A docs-only push is green with its jobs skipped, which proves nothing: these three must have run.
-            for id in $(printf '%s\n' "$runs" | awk '$2 == "success" { print $3 }'); do
-              passed=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" \
-                --jq '[.jobs[] | select(.conclusion == "success") | .name | select(. == "build" or . == "install (macos-15)" or . == "install (macos-26)")] | unique | length')
-              if [ "$passed" -eq 3 ]; then
-                echo "CI built, tested and installed ${SHA} in run ${id}."
-                echo "run=${id}" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            done
-
-            unfinished=$(printf '%s\n' "$runs" | awk '$1 != "completed"' | wc -l)
-            if [ "$unfinished" -eq 0 ]; then
-              echo "::error::No CI run built and installed ${SHA} successfully. After a docs-only commit, start CI by hand (workflow_dispatch), then re-run this."
-              printf '%s\n' "$runs" | sed 's/^/  /' >&2
-              exit 1
-            fi
-
-            echo "CI is still running for ${SHA} (${unfinished} unfinished) -- waiting."
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::error::Timed out waiting for CI on ${SHA} to finish."
-              exit 1
-            fi
-            sleep 20
-          done
-
-  build-macos:
-    # The Mac installer holds a small compiled library, so it's built on a Mac.
-    needs: gate
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26'
-          package-manager-cache: false
-
-      - name: Build the Mac installer
-        run: |
-          set -euo pipefail
-          npm ci --no-fund --no-audit
-          bash tools/build.sh
-          test -s build/netfilter.dylib
-
-      - name: Upload the Mac installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos-installer
-          path: dist/setup-android-emu-macos.sh
-          if-no-files-found: error
-          retention-days: 1
+          bash tools/ci-changes.sh > found
+          cat found
+          if ! grep -q '^run=[0-9]' found; then
+            echo "::error::No CI run built and installed the files in ${GITHUB_SHA}, or its installer has expired. Start CI by hand on the default branch (workflow_dispatch), then re-run this."
+            exit 1
+          fi
+          grep -E '^(run|artifact)=' found >> "$GITHUB_OUTPUT"
 
   release:
-    needs: [gate, build-macos]
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -142,18 +82,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the installer built above, and compare it with the tested one
+      # The very file CI tested, not a second build: Mac runners are scarce.
+      - name: Fetch the tested installer
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CI_RUN: ${{ needs.gate.outputs.ci_run }}
+          ARTIFACT: ${{ needs.gate.outputs.artifact }}
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name macos-installer --dir dist
-          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name setup-android-emu-macos --dir tested
-          if ! cmp dist/setup-android-emu-macos.sh tested/setup-android-emu-macos.sh; then
-            echo "::error::This build differs from the one CI installed and tested. Start CI again for this commit, then re-run this."
-            exit 1
-          fi
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir dist
+          grep -qxF "VERSION=\"${GITHUB_REF_NAME#v}\"" dist/setup-android-emu-macos.sh
           (cd dist && sha256sum setup-android-emu-macos.sh > SHA256SUMS.txt)
 
       - name: Attest build provenance
