@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]   # not every branch: a pull request would run everything twice
+    branches: [main]   # after a merge, tools/ci-changes.sh skips the Mac jobs if the pull request already tested these files
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -14,12 +14,19 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Mac jobs run on GitHub's Macs, or with the repository variable MAC_CI=own on the owner's, in throwaway VMs (tools/mac-ci.py).
+# Pull requests from forks and by Dependabot always run on GitHub's.
 jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      artifact: ${{ steps.diff.outputs.artifact }}
+      own_mac: ${{ vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref || github.ref_name, 'dependabot/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,14 +35,21 @@ jobs:
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash tools/ci-changes.sh "$BASE" >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
+    # Also when "changes" failed: a skipped check counts as passed on a pull request.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-15   # Apple silicon: the installer holds a small compiled library
+    runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-macos-15-{0}', github.run_id) || 'macos-15' }}   # Apple silicon: the installer holds a small compiled library
     timeout-minutes: 15
     steps:
+      - name: Stop if "changes" failed
+        env:
+          ARTIFACT: ${{ needs.changes.outputs.artifact }}
+        run: test -n "$ARTIFACT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -52,24 +66,25 @@ jobs:
           npm audit --audit-level=high
           bash tools/build.sh
           clang --analyze -Xclang -analyzer-werror -o /dev/null src/macos/netfilter.c
+          clang --analyze -DCI_VM -Xclang -analyzer-werror -o /dev/null src/macos/netfilter.c
           bash tools/test.sh
 
       - name: Upload test artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: setup-android-emu-macos
+          name: ${{ needs.changes.outputs.artifact }}
           path: dist/setup-android-emu-macos.sh
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90   # as long as it is there, these files don't need a Mac again
 
   install:
     # The installer from the job above, on Macs that have never had the app.
-    needs: build
+    needs: [changes, build]
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-{0}-{1}', matrix.os, github.run_id) || matrix.os }}
     timeout-minutes: 15
     permissions:
       actions: read
@@ -82,9 +97,10 @@ jobs:
       - name: Install, use and uninstall
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT: ${{ needs.changes.outputs.artifact }}
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name setup-android-emu-macos --dir installer
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir installer
           bash tools/install-test.sh installer/setup-android-emu-macos.sh
 
   shellcheck:
