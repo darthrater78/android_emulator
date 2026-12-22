@@ -236,14 +236,23 @@ const NET_PROFILES = [
 ];
 const profileOf = (i) => NET_PROFILES.find(([id]) => id === i.profile) || NET_PROFILES[0];
 
-// CPU cores Android gets: 1 up to this Mac's cores. Takes effect when the device (re)starts.
+// CPU cores a device gets: 1 up to this Mac's cores. Takes effect when the device (re)starts.
 function coresField(cur) {
   const max = Math.max(1, (S.host || {}).cores || 4);
   return field("CPU cores", el("input", { name: "cores", type: "number", min: 1, max, value: Math.min(max, cur || 4) }),
-    `Of this Mac's ${max}. More cores help when Android is busy; devices running together share them.`);
+    `Of this Mac's ${max}. More cores help when the device is busy; devices running together share them.`);
 }
 
+const isChromebook = (i) => i?.type === "chromebook";
+const memoryField = (cur) => field("Memory (GB)", el("input", { name: "memory", type: "number", min: 3, max: 64, value: cur || 4 }), "4 is enough for a browser with a few tabs.");
+
 function editDialog(inst) {
+  if (isChromebook(inst)) {
+    dialog(`Memory and cores of ${inst.name}`, [memoryField(inst.memory_gb), coresField(inst.cores),
+      el("p", { class: "hint" }, `Storage stays ${inst.size_gb} GB: it can only change with a reset. Saving restarts the Chromebook if it is running.`)],
+    "Save", (f) => doAction({ action: "change", name: inst.name, memory: f.get("memory"), cores: f.get("cores") }));
+    return;
+  }
   dialog(`Edit ${inst.name}`, [
     inst.booted ? el("p", { class: "hint" }, `Storage stays ${inst.size_gb} GB: it can only change with a factory reset.`)
       : field("Android storage (GB)", el("input", { name: "size", type: "number", min: 2, max: 512, value: inst.size_gb })),
@@ -334,7 +343,7 @@ function releaseNotes(markdown) {
 }
 
 function updateAppCard(app) {
-  const link = safeGithubUrl(app.url);
+  const link = safeGithubUrl(app.url), repo = safeGithubUrl((S?.manager || {}).repo);
   const status = app.available
     ? el("span", { class: "mono small st-busy" }, `v${app.current} -> v${app.latest}`)
     : app.error
@@ -346,7 +355,9 @@ function updateAppCard(app) {
   ], "Update this app", () => doAction({ action: "update-app" })), "btn");
   apply.disabled = !app.available || busy();
   return el("div", { class: "update-card" },
-    el("div", { class: "update-head" }, el("strong", {}, "Manager"), apply),
+    el("div", { class: "update-head" }, el("strong", {}, "Android emulator manager"), apply),
+    el("p", { class: "small muted" }, "This app: the web page you are on and the program behind it. It comes from ",
+      repo ? el("a", { href: repo, target: "_blank", rel: "noopener" }, `GitHub, ${new URL(repo).pathname.slice(1)}`) : "GitHub", "."),
     status,
     app.notes ? el("section", { class: "notes", tabindex: "0", "aria-label": `Release notes of v${app.latest}` },
       el("h3", {}, `What's ${app.available ? "new " : ""}in v${app.latest}`), ...releaseNotes(app.notes)) : null,

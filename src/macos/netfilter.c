@@ -7,7 +7,8 @@
 //   OFFLINE     nothing
 // Always allowed: loopback (the emulator needs it) and, except OFFLINE, DNS to the servers in AEMU_ALLOW_DNS.
 // Never allowed, in any profile: the web manager's port on loopback, which Android reaches as 10.0.2.2. The manager has a
-// page there that needs no sign-in. The port is the size of the file named by AEMU_PORT_FILE; no file means 8443.
+// page there that needs no sign-in. A Chromebook's VM runs inside limactl, which gets the same filter: from the VM the
+// Mac's loopback is 192.168.5.2. The port is the size of the file named by AEMU_PORT_FILE; no file means 8443.
 //
 // With AEMU_WINDOW=minimized it also sends the emulator's window to the Dock when the device starts. Done from
 // inside the process, that needs no macOS permission.
@@ -156,7 +157,7 @@ static void minimize(void *unused) {
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, TICK_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), unused, minimize);
 }
 
-// Reads the DNS list, then leaves a mark so the runner knows the filter is really in the emulator (it stops the
+// Reads the DNS list, then leaves a mark so the runner knows the filter is really in the emulator or VM (it stops the
 // device otherwise).
 __attribute__((constructor)) static void start(void) {
   const char *list = getenv("AEMU_ALLOW_DNS"), *mark = getenv("AEMU_FILTER_MARK"), *file = getenv("AEMU_PROFILE_FILE"),
@@ -169,7 +170,7 @@ __attribute__((constructor)) static void start(void) {
     struct in_addr a;
     if (inet_pton(AF_INET, ip, &a) == 1) dns[dns_count++] = ntohl(a.s_addr);
   }
-  if (mark && prog && strncmp(prog, "qemu-system", 11) == 0) {
+  if (mark && prog && (strncmp(prog, "qemu-system", 11) == 0 || strcmp(prog, "limactl") == 0)) {
     int fd = open(mark, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd >= 0) close(fd);
   }

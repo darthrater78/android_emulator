@@ -461,9 +461,10 @@ class Req:
             raise ValueError(message)
 
     def device_options(self) -> list[str]:
-        """--data-size/--cores, for add and change."""
+        """--data-size, --cores and (Chromebooks) --memory, for add and change."""
         pairs = [("--data-size", self.opt_int("size", 2, 512, "Storage")),
-                 ("--cores", self.opt_int("cores", 1, os.cpu_count() or 1, "CPU cores"))]
+                 ("--cores", self.opt_int("cores", 1, os.cpu_count() or 1, "CPU cores")),
+                 ("--memory", self.opt_int("memory", 3, 64, "Memory"))]
         return [x for flag, value in pairs if value for x in (flag, value)]
 
 
@@ -549,10 +550,12 @@ def act_unlock_extension(r: Req) -> Action:
 
 def act_add(r: Req) -> Action:
     kind = r.data.get("type")
-    if kind not in ("phone", "tablet", "desktop"):
-        raise ValueError("Pick phone, tablet or desktop.")
+    if kind not in ("phone", "tablet", "desktop", "chromebook"):
+        raise ValueError("Pick phone, tablet, desktop or chromebook.")
     new_name = r.opt_name()
     args = ["--device", kind] + (["--name", new_name] if new_name else []) + r.device_options()
+    if kind == "chromebook":
+        return "job", args, f"Add Chromebook {new_name or ''}".strip()
     if version := r.opt_version():
         args += ["--android", version]
     if r.data.get("profile") in NET_PROFILES[1:]:

@@ -23,13 +23,14 @@ function deviceRow(i) {
   const dis = busy(), up = i.state === "active" || i.state === "activating", act = (a, extra) => deviceAction(i, a, extra);
   const net = el("select", { "aria-label": `Network profile of ${i.name}`, disabled: dis, onchange: (e) => act("profile", { profile: e.target.value })() },
     NET_PROFILES.map(([id, label]) => el("option", { value: id, selected: id === profileOf(i)[0] }, label)));
+  const book = isChromebook(i);
   return el("li", { class: "local-device" },
     el("div", { class: "device-text" }, el("strong", {}, i.name), el("span", { class: `small ${stClass(i.state)}` }, STATE_TEXT[i.state] || i.state),
-      el("span", { class: "small muted" }, `${i.android}, ${i.cores ?? 4} cores, ${gb(i.data_mb)} of ${i.size_gb} GB`)),
-    el("div", { class: "row wrap" }, net,
+      el("span", { class: "small muted" }, `${book ? i.chromeos : i.android}, ${i.cores ?? 4} cores, ${gb(i.data_mb)} of ${i.size_gb} GB`)),
+    el("div", { class: "row wrap" }, book ? null : net,
       up ? [btn("Restart", act("restart"), "btn", { disabled: dis }), btn("Stop", act("stop"), "btn", { disabled: dis })] : btn("Start", act("start"), "btn", { disabled: dis }),
       btn("Edit…", () => editDialog(i), "btn", { disabled: dis }),
-      i.state === "active" ? [btn("Display…", () => displayDialog(i)),
+      i.state === "active" && !book ? [btn("Display…", () => displayDialog(i)),
         btn(`Keyboard ${i.keyboard_hidden ? "off" : "on"}`, act("keyboard", { show: Boolean(i.keyboard_hidden) }), "btn btn-quiet"),
         btn(`Animations ${i.animations_off ? "off" : "on"}`, act("animations", { on: Boolean(i.animations_off) }), "btn btn-quiet")] : null,
       btn(`Starts ${i.autostart ? "with this Mac" : "by hand"}`, act("autostart", { on: !i.autostart }), "btn btn-quiet", { "aria-pressed": i.autostart ? "true" : "false" }),

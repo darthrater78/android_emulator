@@ -37,7 +37,7 @@ def stamped(path: str) -> str:
 
 files = {name: stamped(path).encode("utf-8") for name, path in {
     "aemu.py": "src/macos/aemu.py", "server.py": "src/webui/server.py", "updates.py": "src/updates.py",
-    "requirements.txt": "src/macos/requirements.txt", "web-ui/app.html": "src/webui/app.html",
+    "requirements.txt": "src/macos/requirements.txt", "chromebook.sh": "src/macos/chromebook.sh", "web-ui/app.html": "src/webui/app.html",
     "web-ui/app.css": "src/webui/app.css", "web-ui/app.js": "src/webui/app.js", "web-ui/common.js": "src/webui/common.js",
     "web-ui/local.html": "src/webui/local.html", "web-ui/local.js": "src/webui/local.js",
     "web-ui/lock.js": "src/webui/lock.js", "web-ui/art.svg": "src/webui/art.svg", "web-ui/font/OFL.txt": "src/webui/font/OFL.txt"}.items()}

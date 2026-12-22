@@ -121,6 +121,85 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.m.image_of(self.m.devices()[0]), f"34/{self.m.PLAYSTORE}")
         self.assertEqual(len(self.m.leftovers_json()), 1)
 
+    def chromebook(self, **more: Any) -> dict[str, Any]:
+        d = {"name": "book", "type": "chromebook", "slot": 2, "size": 20, "cores": 4, "memory": 4, "vm": "cb1", **more}
+        (self.m.VMS / "cb1").mkdir(parents=True)
+        (self.m.VMS / "cb1/lima.yaml").write_text("{}", encoding="utf-8")
+        self.m.save_devices([self.dev, d])
+        return d
+
+    def test_chromebook_shares_nothing_with_the_mac(self) -> None:
+        c = self.m.vm_config(self.chromebook(), ["10.0.0.53"])
+        self.assertEqual((c["mounts"], c["dns"], c["hostResolver"], c["memory"]), ([], ["10.0.0.53"], {"enabled": False}, "4GiB"))
+        self.assertEqual(c["portForwards"][0], {"guestSocket": "/run/aemu/screen.sock", "hostSocket": str(self.m.RUN / "screen-book.sock")})
+        self.assertEqual(c["portForwards"][1:], [{"guestIP": "0.0.0.0", "guestPortRange": [1, 65535], "proto": "any", "ignore": True}])
+        self.assertFalse(c["ssh"]["forwardAgent"] or c["ssh"]["loadDotSSHPubKeys"])
+
+    def test_chromebook_runs_behind_the_filter_until_asked_to_stop(self) -> None:
+        d = self.chromebook()
+        self.assertEqual(self.m.run_chromebook(d), 0)   # no filter: it doesn't start
+        self.m.APP.mkdir(parents=True)
+        self.m.NETFILTER.touch()
+        child = mock.Mock(pid=1, returncode=0, **{"poll.side_effect": [None, 0]})
+        with mock.patch.object(self.m.subprocess, "Popen", return_value=child) as popen, mock.patch.object(self.m, "dhcp_dns", return_value=[]), \
+                mock.patch.object(self.m, "require_filter"), mock.patch.object(self.m.signal, "signal"), mock.patch.object(self.m, "bring_up_chromebook"):
+            self.assertEqual(self.m.run_chromebook(d), 1)   # it ended by itself
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual((env["DYLD_INSERT_LIBRARIES"], env["AEMU_PORT_FILE"]), (str(self.m.NETFILTER), str(self.m.PORT_FILE)))
+        self.assertEqual(list(self.m.RUN.glob("book*")), [])
+
+    def test_chromebook_is_running_only_once_its_screen_is(self) -> None:
+        d = self.chromebook()
+        self.m.agent_state = lambda label: {"loaded": True, "pid": 5, "exit": None}
+        self.assertEqual(self.m.device_state(d), "activating")
+        for info, want in (({"pid": 1, "ready": False}, "activating"), ({"pid": 1, "ready": True}, "active"), ({"pid": 1}, "active")):
+            self.m.write_json(self.m.RUN / "book.json", info)
+            self.assertEqual(self.m.device_state(d), want)
+
+    def test_chromebook_with_a_black_screen_is_still_starting(self) -> None:
+        d, asked, failed = self.chromebook(), self.m.threading.Event(), self.m.threading.Event()
+        up = iter([False, False, True])   # the screen answers from the start, ChromeOS only the third time
+        answers = lambda d, cmd=("true",): True if cmd == ("true",) else next(up)
+        with mock.patch.object(self.m, "screen_answers", return_value=True), mock.patch.object(self.m, "vm_answers", answers), \
+                mock.patch.object(self.m, "set_up_vm"), mock.patch.object(asked, "wait", return_value=False) as waited:
+            self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
+            self.assertEqual(waited.call_count, 2)
+            self.assertTrue(self.m.read_json(self.m.RUN / "book.json", {})["ready"])
+            self.m.set_up_vm.side_effect = self.m.Fail("no network")
+            self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
+        self.assertTrue(asked.is_set() and failed.is_set())   # the runner then stops the VM and reports a failure
+
+    def test_chromebook_refuses_what_only_android_has(self) -> None:
+        self.chromebook()
+        for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--set-profile", "book", "--net-profile", "offline"], ["--rotate", "book"]):
+            with self.assertRaisesRegex(self.m.Fail, "is a Chromebook"):
+                self.m.dispatch(self.m.parser().parse_args(args))
+        with self.assertRaisesRegex(self.m.Fail, "only change with a reset"):
+            self.m.dispatch(self.m.parser().parse_args(["--name", "book", "--data-size", "30"]))
+        self.assertEqual(self.m.images_in_use(), {f"34/{self.m.PLAYSTORE}"})
+
+    def test_chromebook_downloads_are_checked_and_kept_while_needed(self) -> None:
+        with mock.patch.object(self.m, "fetch", lambda url, dest, timeout=0: dest.write_bytes(b"other")), self.assertRaisesRegex(self.m.Fail, "checksum"):
+            self.m.install_chromebook_parts()
+        self.assertEqual(list(self.m.CHROMEOS.iterdir()), [])
+        self.m.LIMA.mkdir()
+        self.m.LINUX.touch()
+        old = self.m.CHROMEOS / "chromeos-1.zip"
+        old.touch()
+        d = self.chromebook()
+        self.assertEqual([x["path"] for x in self.m.leftovers_json()], [str(old)])
+        self.m.save_devices([])   # removed without its data
+        self.assertEqual({x["path"] for x in self.m.leftovers_json()}, {str(self.m.VMS / d["vm"]), str(old), str(self.m.LIMA), str(self.m.LINUX)})
+        self.m.cmd_cleanup()
+        self.assertEqual(self.m.leftovers_json(), [])
+
+    def test_chromebook_name_must_fit_a_socket_path(self) -> None:
+        a = self.m.parser().parse_args(["--device", "chromebook", "--name", "a" * 31])
+        with mock.patch.object(self.m, "RUN", Path("/" + "x" * 70)), mock.patch.object(self.m, "install_chromebook_parts") as parts:
+            with self.assertRaisesRegex(self.m.Fail, "shorter name"):
+                self.m.dispatch(a)
+            parts.assert_not_called()
+
     def test_unknown_profile_closes_the_network(self) -> None:
         self.assertEqual(self.m.profile_of({}), "home")
         self.assertEqual(self.m.profile_of({"profile": "typo"}), "offline")

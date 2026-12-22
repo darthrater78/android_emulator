@@ -338,6 +338,9 @@ class Manager(unittest.TestCase):
         ext = "ddkjiahejlhfcafbddmgiahcphecmpfh"
         cases = [({"action": "profile", "name": "a", "profile": "outside"}, ["--set-profile", "a", "--net-profile", "outside"]),
                  ({"action": "profile", "name": "a", "profile": "x"}, None), ({"action": "stop", "name": "a;id"}, None),
+                 ({"action": "add", "type": "chromebook", "name": "c", "size": "20", "cores": 1, "memory": "4", "android": "37", "profile": "offline"},
+                  ["--device", "chromebook", "--name", "c", "--data-size", "20", "--cores", "1", "--memory", "4"]),
+                 ({"action": "add", "type": "chromebook", "memory": "4;id"}, None), ({"action": "add", "type": "toaster"}, None),
                  ({"action": "upgrade", "name": "a", "android": "37.2"}, ["--upgrade", "a", "--android", "37.2"]), ({"action": "upgrade", "name": "a", "android": "37;id"}, None),
                  ({"action": "clone", "name": "a", "new_name": "--yes"}, None), ({"action": "restore", "name": "a", "snapshot": "s"}, None),
                  ({"action": "restore", "name": "a", "snapshot": "../b", "confirm": "a"}, None),

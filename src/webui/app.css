@@ -16,7 +16,7 @@
   color-scheme: dark;
 }
 .device-phone { --wall-1: #2B2350; --wall-2: #CDBFFF; --wall-3: #5948A6; --ar: .45; } .device-tablet { --wall-1: #103D2A; --wall-2: #3DDC84; --wall-3: #1F7A52; --ar: 1.6; }
-.device-desktop { --wall-1: #12304F; --wall-2: #A6D0FF; --wall-3: #2470BE; --ar: 1.7778; }
+.device-desktop, .device-chromebook { --wall-1: #12304F; --wall-2: #A6D0FF; --wall-3: #2470BE; --ar: 1.7778; }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--side); color: var(--text); font: 400 14px/1.5 var(--font); }
 a { color: var(--accent); } a:hover { color: var(--text); }
