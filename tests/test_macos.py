@@ -148,6 +148,14 @@ class Backend(unittest.TestCase):
             started.assert_called_once()
             self.assertTrue(started.call_args.kwargs["start_new_session"])
 
+    def test_update_check_brings_the_release_notes(self) -> None:
+        self.m.APP.mkdir(parents=True)
+        (self.m.APP / "updates.py").write_bytes((ROOT / "src/updates.py").read_bytes())
+        u = self.m.updates_module()
+        for body, want in (("### Fixed\n- x", "### Fixed\n- x"), (None, ""), ("y" * 50_000, "y" * u.NOTES_MAX)):
+            with mock.patch.object(u, "gh_json", return_value=({"tag_name": "v2026.02.02", "body": body}, None)):
+                self.assertEqual(u.check_app("2026.02.02", "https://github.com/o/r")["notes"], want)
+
     def test_sdk_update_never_under_a_running_device(self) -> None:
         self.m.save_devices([self.dev])
         with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "install_sdk") as install:

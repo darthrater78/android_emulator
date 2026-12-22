@@ -286,16 +286,27 @@ def run_job(args: list[str]) -> None:
     with lock:
         job.update(running=False, code=code, ended=time.time())
         status_cache["t"] = 0
-    if code == 0 and args and args[0] in ("--update-app", "--update-sdk"):
+    # Not after --update-app: this is still the old version then. The new one checks when it starts (for_this_version).
+    if code == 0 and args and args[0] in ("--update-sdk", "--upgrade"):
         threading.Thread(target=run_update_check, daemon=True).start()
 
 
 def load_updates_file() -> dict[str, Any] | None:
     try:
         raw = json.loads(UPDATES_FILE.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
+        return for_this_version(raw) if isinstance(raw, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def for_this_version(data: dict[str, Any]) -> dict[str, Any]:
+    """The last check as it applies to the manager that runs now. One made by an earlier version would still offer the
+    update that has just been installed; without its time, a new check runs at once."""
+    app, sdk = data.get("app"), data.get("sdk")
+    if not isinstance(app, dict) or app.get("current") == VERSION:
+        return data
+    return {**data, "app": {**app, "current": VERSION, "available": False, "error": None}, "checked_at": 0,
+            "available_count": int(isinstance(sdk, dict) and bool(sdk.get("available")))}
 
 
 def save_updates_file(data: dict[str, Any]) -> None:
@@ -361,7 +372,8 @@ def update_checker_loop() -> None:
     with updates_lock:
         if updates_state["data"] is None:
             updates_state["data"] = load_updates_file()
-    time.sleep(60)
+        just_updated = isinstance(updates_state["data"], dict) and not updates_state["data"].get("checked_at")
+    time.sleep(2 if just_updated else 60)
     retry_at = 0.0
     while True:
         with updates_lock:

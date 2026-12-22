@@ -1942,7 +1942,7 @@ def cmd_check_updates(as_json: bool) -> None:
     if as_json:
         print(json.dumps(report))
         return
-    say(f"Manager:  {app['current']}" + (f" -> {app['latest']}" if app["available"] else f" ({app['error'] or 'up to date'})"))
+    say(f"This app: {app['current']}" + (f" -> {app['latest']}" if app["available"] else f" ({app['error'] or 'up to date'})"))
     for x in sdk["installed"]:
         say(f"Android:  {x['id']} {x['version']}" + (f" -> {x['available']}" if x["available"] else ""))
     for x in report["newer_android"]:

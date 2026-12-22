@@ -27,7 +27,7 @@ class Manager(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(dir="/tmp")   # short: Unix socket paths are limited to ~100 characters
         d = Path(cls.tmp.name)
         fake = d / "setup"
-        fake.write_text('#!/bin/sh\n[ "$1" = --restart ] && echo "$*" >> "$(dirname "$0")/calls"\necho \'{"instances":[]}\'\n', encoding="utf-8")
+        fake.write_text('#!/bin/sh\n[ "$1" = --restart ] && echo "$*" >> "$(dirname "$0")/calls"\n[ "$1" = --check-updates ] && echo "$*" >> "$(dirname "$0")/checks"\necho \'{"instances":[]}\'\n', encoding="utf-8")
         fake.chmod(0o700)
         (d / "key").write_text(base64.b64encode(secrets.token_bytes(32)).decode(), encoding="utf-8")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=t",
@@ -315,6 +315,22 @@ class Manager(unittest.TestCase):
         self.assertNotIn("Password changed", self.ask("GET", "/local/api/status", {}))
         self.ask("POST", "/api/rescue-seen", {**self.JS, **self.origin, **cookie}, "{}")
         self.assertNotIn("Password changed", self.ask("GET", "/api/status", cookie))
+
+    def test_an_installed_update_is_no_longer_offered(self) -> None:
+        d, version = Path(self.tmp.name), "@@VERSION@@"
+        for current, want in ((version, 2), ("2026.01.01", 1)):   # checked by this version; by the one before the update
+            self.stop()
+            (d / "checks").unlink(missing_ok=True)
+            (d / "state/updates.json").write_text(json.dumps({"checked_at": int(time.time()), "available_count": 2, "sdk": {"available": True},
+                                                              "app": {"current": current, "latest": version, "available": True}}), encoding="utf-8")
+            self.start()
+            self.assertIn(f'"available": {want}', self.ask("GET", "/local/api/status", {}))
+            self.assertIn(f'"current": "{version}"', self.ask("GET", "/local/api/updates", {}))
+        for _ in range(60):   # and the new version checks again by itself
+            if (d / "checks").exists():
+                return
+            time.sleep(0.1)
+        self.fail("no new check")
 
     def test_page_input_is_checked(self) -> None:
         code = ("import importlib.util,json,sys;s=importlib.util.spec_from_file_location('s',sys.argv[1]);m=importlib.util.module_from_spec(s);"

@@ -19,6 +19,7 @@ VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(\d+))?$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SCRIPT_ASSET = "setup-android-emu-macos.sh"
 SUMS_ASSET = "SHA256SUMS.txt"
+NOTES_MAX = 20_000   # characters of release notes the page gets
 
 
 def ver_tuple(v: str) -> tuple[int, int, int, int] | None:
@@ -120,6 +121,7 @@ def check_app(version: str, repo_url: str) -> dict[str, Any]:
         "verifiable": False,
         "url": None,
         "published_at": None,
+        "notes": "",
         "error": None,
     }
     if not parsed:
@@ -148,6 +150,7 @@ def check_app(version: str, repo_url: str) -> dict[str, Any]:
         available=newer and verifiable,
         url=html_url,
         published_at=str(data.get("published_at") or "") or None,
+        notes=str(data.get("body") or "")[:NOTES_MAX],   # the page shows it as text, never as HTML
     )
     if newer and not verifiable:
         res["error"] = f"Release v{latest} is missing {SCRIPT_ASSET} or {SUMS_ASSET}; refusing unverified update."

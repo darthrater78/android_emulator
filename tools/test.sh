@@ -13,6 +13,7 @@ start web "$py" tests/test_web.py
 start macos "$py" tests/test_macos.py
 start input node tests/input.test.mjs
 start chromebook node tests/chromebook.test.mjs
+start notes node tests/notes.test.mjs
 
 failed=0
 for t in "${pids[@]}"; do

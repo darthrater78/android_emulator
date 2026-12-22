@@ -146,6 +146,9 @@ input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(
 .codes { font-size: 15px; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--busy); vertical-align: middle; margin-right: 6px; }
 .update-card { background: var(--card); border-radius: var(--r-md); padding: var(--s-lg); display: flex; flex-direction: column; gap: var(--s-sm); } .update-card .btn { background: color-mix(in srgb, var(--card), var(--text) 12%); }
+.notes { max-height: 320px; overflow-y: auto; padding: var(--s-md) var(--s-lg); border-radius: var(--r-sm); background: var(--side); overflow-wrap: anywhere; }
+.notes h3 { color: var(--accent); } .notes h4 { margin: var(--s-md) 0 var(--s-xs); font-size: 14px; font-weight: 650; } .notes p { margin-top: var(--s-sm); }
+.notes ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: var(--s-xs); } .notes code { font: 12px/1.6 var(--mono); }
 .update-head { display: flex; justify-content: space-between; align-items: center; gap: var(--s-sm); }
 .toast { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 1; max-width: min(460px, calc(100vw - 32px)); padding: var(--s-md) 20px; background: var(--text); color: var(--on-accent); font-weight: 600; border-radius: var(--r-md); }
 

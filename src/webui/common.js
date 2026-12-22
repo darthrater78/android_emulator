@@ -64,7 +64,9 @@ const CREDIT = "The Android robot is reproduced or modified from work created an
 // ---------------------------------------------------------------- status
 async function refresh() {
   try {
-    S = await api("/api/status");
+    const now = await api("/api/status"), before = S?.manager?.version;
+    if (before && now.manager?.version !== before) { location.reload(); return; }   // the app was updated: this page is the old one
+    S = now;
     $("#offline").hidden = true;
   } catch (e) {
     $("#offline").hidden = false;
@@ -297,6 +299,40 @@ function fmtChecked(ts) {
   return hrs < 48 ? `Checked ${hrs} h ago` : `Checked ${new Date(ts * 1000).toLocaleDateString()}`;
 }
 
+// Release notes from GitHub, as page elements: headings, lists, **bold**, `code` and links. Only text goes in, never HTML,
+// and a link has to be https; anything else stays as it was written.
+function noteText(text) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/).filter(Boolean).map((part) => {
+    if (part.startsWith("**") && part.length > 4) return el("strong", {}, noteText(part.slice(2, -2)));
+    if (part.startsWith("`") && part.length > 2) return el("code", {}, part.slice(1, -1));
+    const link = /^\[([^\]]+)\]\((.+)\)$/.exec(part);
+    if (!link) return part;
+    return link[2].startsWith("https://") ? el("a", { href: link[2], target: "_blank", rel: "noopener noreferrer" }, link[1]) : link[1];
+  });
+}
+
+function releaseNotes(markdown) {
+  const out = [];
+  let list = null, last = null;      // the open list, and the lines of the open paragraph or list item
+  const close = () => { if (last) last.node.append(...noteText(last.lines.join(" ")).flat()); last = null; };
+  for (const raw of markdown.split(/\r?\n/)) {
+    const line = raw.trim(), head = /^#{1,6}\s+(.+)$/.exec(line), item = /^[-*]\s+(.+)$/.exec(line);
+    if (!line) { close(); list = null; continue; }
+    if (head) { close(); list = null; out.push(el("h4", {}, noteText(head[1]))); continue; }
+    if (item) {
+      close();
+      if (!list) out.push(list = el("ul", {}));
+      last = { node: el("li", {}), lines: [item[1]] };
+      list.append(last.node);
+      continue;
+    }
+    if (!last) { last = { node: el("p", {}), lines: [] }; out.push(last.node); }
+    last.lines.push(line);
+  }
+  close();
+  return out;
+}
+
 function updateAppCard(app) {
   const link = safeGithubUrl(app.url);
   const status = app.available
@@ -304,15 +340,17 @@ function updateAppCard(app) {
     : app.error
       ? el("span", { class: "small muted" }, `v${app.current} · ${app.error}`)
       : el("span", { class: "mono small st-active" }, `v${app.current} · up to date`);
-  const apply = btn("Update manager…", () => dialog("Update manager", [
-    el("p", {}, `Downloads v${app.latest} from GitHub, verifies its SHA-256 checksum, and updates the manager.`),
-    el("p", { class: "hint" }, "The manager reconnects briefly. Running devices keep running."),
-  ], "Update manager", () => doAction({ action: "update-app" })), "btn");
+  const apply = btn("Update this app…", () => dialog("Update this app", [
+    el("p", {}, `Downloads v${app.latest} from GitHub, checks it against the release's SHA-256 list, and installs it on the Mac.`),
+    el("p", { class: "hint" }, "This page reconnects in a moment. Running devices keep running."),
+  ], "Update this app", () => doAction({ action: "update-app" })), "btn");
   apply.disabled = !app.available || busy();
   return el("div", { class: "update-card" },
     el("div", { class: "update-head" }, el("strong", {}, "Manager"), apply),
     status,
-    link ? el("p", { class: "small" }, el("a", { href: link, target: "_blank", rel: "noopener" }, `Release notes v${app.latest}`)) : null);
+    app.notes ? el("section", { class: "notes", tabindex: "0", "aria-label": `Release notes of v${app.latest}` },
+      el("h3", {}, `What's ${app.available ? "new " : ""}in v${app.latest}`), ...releaseNotes(app.notes)) : null,
+    link ? el("p", { class: "small" }, el("a", { href: link, target: "_blank", rel: "noopener" }, `v${app.latest} on GitHub`)) : null);
 }
 
 function updateSdkCard(sdk, newer) {
