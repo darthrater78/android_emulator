@@ -250,13 +250,31 @@ function coresField(cur) {
 }
 
 const isChromebook = (i) => i?.type === "chromebook";
-const memoryField = (cur) => field("Memory (GB)", el("input", { name: "memory", type: "number", min: 3, max: 64, value: cur || 4 }), "4 is enough for a browser with a few tabs.");
+const memoryField = (cur) => field("Memory (GB)", el("input", { name: "memory", type: "number", min: 3, max: 64, value: cur || 4 }), "4 is enough for a browser with a few tabs. Android apps need 6, and 8 is better.");
+// Android on a Chromebook. Ticking it raises the numbers beside it to what Android needs; unticking puts them back.
+const ANDROID_NEEDS = { memory: 8, size: 24 };   // GB. It also runs with 6 and 16
+function androidField(on, hint) {
+  const was = {};
+  const tick = el("input", { type: "checkbox", name: "android_apps", value: "1", checked: on, onchange: () => {
+    for (const [name, good] of Object.entries(ANDROID_NEEDS)) {
+      const box = tick.form?.elements[name];
+      if (!box) continue;
+      if (tick.checked && Number(box.value) < good) { was[name] = box.value; box.value = good; }
+      else if (!tick.checked && was[name] && Number(box.value) === good) box.value = was[name];
+    }
+  } });
+  return el("div", { class: "field" }, el("label", { class: "check" }, tick, "Android apps and Play Store"), el("span", { class: "hint" }, hint));
+}
+const wantsAndroid = (f) => f.get("android_apps") === "1";
 
 function editDialog(inst) {
   if (isChromebook(inst)) {
-    dialog(`Memory and cores of ${inst.name}`, [memoryField(inst.memory_gb), coresField(inst.cores),
+    dialog(`Hardware and Android apps of ${inst.name}`, [memoryField(inst.memory_gb), coresField(inst.cores),
+      inst.debian ? el("p", { class: "hint" }, "This Chromebook was made with an older Linux that can't run Android apps. A reset can add them.")
+        : androidField(inst.android_apps, inst.android_apps ? "Turning them off keeps the apps and their data, for when you turn them on again."
+          : "Runs Android 13 inside this Chromebook. The first time downloads about 1.3 GB."),
       el("p", { class: "hint" }, `Storage stays ${inst.size_gb} GB: it can only change with a reset. Saving restarts the Chromebook if it is running.`)],
-    "Save", (f) => doAction({ action: "change", name: inst.name, memory: f.get("memory"), cores: f.get("cores") }));
+    "Save", (f) => doAction({ action: "change", name: inst.name, memory: f.get("memory"), cores: f.get("cores"), ...(inst.debian ? {} : { android_apps: wantsAndroid(f) }) }));
     return;
   }
   dialog(`Edit ${inst.name}`, [

@@ -27,7 +27,26 @@ class Manager(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(dir="/tmp")   # short: Unix socket paths are limited to ~100 characters
         d = Path(cls.tmp.name)
         fake = d / "setup"
-        fake.write_text('#!/bin/sh\n[ "$1" = --restart ] && echo "$*" >> "$(dirname "$0")/calls"\n[ "$1" = --check-updates ] && echo "$*" >> "$(dirname "$0")/checks"\necho \'{"instances":[]}\'\n', encoding="utf-8")
+        fake.write_text(
+            '#!/bin/sh\n'
+            'd=$(dirname "$0")\n'
+            '[ "$1" = --restart ] && echo "$*" >> "$d/calls"\n'
+            '[ "$1" = --check-updates ] && echo "$*" >> "$d/checks"\n'
+            'if [ "$1" = --install-apk ]; then\n'
+            '  [ "$2" = refuses ] && { echo "Error: Failure [INSTALL_FAILED_OLDER_SDK]"; exit 1; }\n'
+            '  if [ "$2" = slow ]; then\n'
+            '    touch "$d/slow.ready"\n'
+            '    n=$(wc -c)\n'
+            '    echo "$*" $n > "$d/apk-slow"\n'
+            '    i=0; while [ ! -e "$d/release" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n'
+            '    exit 0\n'
+            '  fi\n'
+            '  echo "$*" $(wc -c) > "$d/apk"\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo \'{"instances":[]}\'\n',
+            encoding="utf-8",
+        )
         fake.chmod(0o700)
         (d / "key").write_text(base64.b64encode(secrets.token_bytes(32)).decode(), encoding="utf-8")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=t",
@@ -110,6 +129,12 @@ class Manager(unittest.TestCase):
         for headers in ({"Transfer-Encoding": "chunked"}, {"Content-Length": "-1"}, {"Content-Length": "1e3"}):
             r = self.ask("POST", "/login", {**self.origin, **headers}, "", keep=True)
             self.assertTrue(r.startswith("HTTP/1.1 400"), (headers, r[:80]))
+        for raw_te in ("Transfer-Encoding: \r\nTransfer-Encoding: chunked\r\n", "Transfer-Encoding: \r\n"):
+            s = self.conn()
+            s.sendall((f"POST /login HTTP/1.1\r\nHost: {self.host}\r\nOrigin: https://{self.host}\r\n{raw_te}\r\n").encode())
+            r = self.read(s)
+            self.assertTrue(r.startswith("HTTP/1.1 400"), (raw_te, r[:80]))
+            self.assertIn("Connection: close", r)
         big = self.ask("POST", "/x", {"Origin": "https://evil.example", "Content-Length": "9999999"}, keep=True)
         self.assertIn("Connection: close", big)
 
@@ -332,6 +357,92 @@ class Manager(unittest.TestCase):
             time.sleep(0.1)
         self.fail("no new check")
 
+    def test_an_apk_goes_straight_through(self) -> None:
+        d = Path(self.tmp.name)
+        got, me = d / "apk", self.origin | self.sign_in()
+        good = me | {"X-Requested-With": "aemu", "Content-Type": "application/octet-stream"}
+        small = "PK"
+        for path, headers, want in (("name=b&sizes=2", {**good, "Cookie": ""}, " 401 "), ("name=b&sizes=2", {**good, "Origin": "https://evil.example"}, " 403 "),
+                                    ("name=b&sizes=2", me, " 403 "), ("name=b&sizes=1", good, " 400 "), ("name=b&sizes=2,0", good, " 400 "),
+                                    ("name=b;id&sizes=2", good, " 400 "), ("name=b", good, " 400 ")):
+            self.assertIn(want, self.ask("POST", f"/api/apk?{path}", headers, small)[:20], path)
+        body = "PK" * 100_000   # more than any other request may bring
+        self.assertIn('"Signed out"', self.ask("POST", "/api/apk?name=b&sizes=200000", {**good, "Cookie": ""}, body))   # the browser gets to read it
+        self.assertFalse(got.exists())
+        self.assertIn(" 200 ", self.ask("POST", "/api/apk?name=b&sizes=150000,50000", good, body)[:20])
+        self.assertEqual(got.read_text(encoding="utf-8").split(), ["--install-apk", "b", "--apk-sizes", "150000,50000", "200000"])
+        r = self.ask("POST", "/api/apk?name=refuses&sizes=200000", good, body)   # it answers before it has read everything
+        self.assertIn(" 502 ", r[:20])
+        self.assertIn('"Failure [INSTALL_FAILED_OLDER_SDK]"', r)
+        # Oversized upload still returns 413 with its reason instead of trying to drain 8 GiB.
+        too_big = 8 * 1024 ** 3 + 1
+        s = self.conn()
+        s.sendall((f"POST /api/apk?name=b&sizes={too_big} HTTP/1.1\r\nHost: {self.host}\r\n"
+                   + "".join(f"{k}: {v}\r\n" for k, v in good.items()) + f"Content-Length: {too_big}\r\n\r\nPK").encode())
+        r413 = self.read(s)
+        self.assertIn(" 413 ", r413[:20])
+        self.assertIn("That app is too large.", r413)
+        # Per-device busy tracking: same Chromebook gets 409 with reason; another Chromebook succeeds.
+        for f in ("slow.ready", "release", "apk-slow"):
+            (d / f).unlink(missing_ok=True)
+        first: list[str] = []
+        t = threading.Thread(target=lambda: first.append(self.ask("POST", "/api/apk?name=slow&sizes=200000", good, body)))
+        t.start()
+        for _ in range(100):
+            if (d / "slow.ready").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue((d / "slow.ready").exists())
+        r409 = self.ask("POST", "/api/apk?name=slow&sizes=200000", good, body)
+        self.assertIn(" 409 ", r409[:20])
+        self.assertIn("Another app is being installed", r409)
+        self.assertIn(" 200 ", self.ask("POST", "/api/apk?name=b&sizes=200000", good, body)[:20])
+        (d / "release").touch()
+        t.join(timeout=10)
+        self.assertIn(" 200 ", first[0][:20])
+        # A browser that leaves after sending all of it: Android goes on, and the Chromebook stays busy until it is done
+        for f in ("slow.ready", "release", "apk-slow"):
+            (d / f).unlink(missing_ok=True)
+        left = self.conn()
+        self.send(left, "POST", "/api/apk?name=slow&sizes=200", good, "PK" * 100)
+        for _ in range(100):
+            if (d / "apk-slow").exists():
+                break
+            time.sleep(0.05)
+        left.close()
+        time.sleep(0.5)
+        self.assertIn(" 409 ", self.ask("POST", "/api/apk?name=slow&sizes=2", good, small)[:20])
+        (d / "release").touch()
+        for _ in range(100):
+            if " 409 " not in (r := self.ask("POST", "/api/apk?name=slow&sizes=2", good, small))[:20]:
+                break
+            time.sleep(0.05)
+        self.assertIn(" 200 ", r[:20])
+        got.unlink()
+        s = self.conn()   # a browser that goes away in the middle doesn't block the next one
+        s.sendall("\r\n".join(["POST /api/apk?name=b&sizes=200000 HTTP/1.1", f"Host: {self.host}", *(f"{k}: {v}" for k, v in good.items()), "Content-Length: 200000", "", "PK"]).encode())
+        s.close()
+        for _ in range(100):
+            if got.exists() and got.read_text(encoding="utf-8").endswith(" 2\n"):
+                break
+            time.sleep(0.05)
+        self.assertIn(" 200 ", self.ask("POST", "/api/apk?name=b&sizes=200000", good, body)[:20])
+
+    def test_an_apk_that_hangs_is_ended(self) -> None:
+        code = """import importlib.util, os, socket, sys, time
+spec = importlib.util.spec_from_file_location("srv", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.APK_TIME = 0.5
+a, b = socket.socketpair(); b.sendall(b"x" * 2000)
+h = m.Handler.__new__(m.Handler); h.connection = a; h.rfile = a.makefile("rb"); h.unread = 2000
+code, said = h.pass_on(["/bin/sh", "-c", f"sleep 60 & echo $! > {sys.argv[2]}; wait"])
+print(code, said); time.sleep(0.2)
+try: os.kill(int(open(sys.argv[2]).read()), 0); print("still there")
+except ProcessLookupError: print("gone")
+"""
+        p = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "src/webui/server.py"), str(Path(self.tmp.name) / "hang.pid")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.stdout.splitlines(), ["124 Android didn't finish installing it in time.", "gone"], p.stderr)
+
     def test_page_input_is_checked(self) -> None:
         code = ("import importlib.util,json,sys;s=importlib.util.spec_from_file_location('s',sys.argv[1]);m=importlib.util.module_from_spec(s);"
                 "s.loader.exec_module(m)\nfor d in json.load(sys.stdin):\n try: print(json.dumps(m.build_action(d)[1]))\n except ValueError: print('refused')")
@@ -340,6 +451,11 @@ class Manager(unittest.TestCase):
                  ({"action": "profile", "name": "a", "profile": "x"}, None), ({"action": "stop", "name": "a;id"}, None),
                  ({"action": "add", "type": "chromebook", "name": "c", "size": "20", "cores": 1, "memory": "4", "android": "37", "profile": "offline"},
                   ["--device", "chromebook", "--name", "c", "--data-size", "20", "--cores", "1", "--memory", "4", "--net-profile", "offline"]),
+                 ({"action": "add", "type": "chromebook", "android_apps": True}, ["--device", "chromebook", "--android-apps", "on"]), ({"action": "add", "type": "chromebook", "android_apps": "on"}, None),
+                 ({"action": "change", "name": "a", "android_apps": False}, ["--name", "a", "--android-apps", "off"]),
+                 ({"action": "reset", "name": "a", "confirm": "a", "android_apps": True}, ["--reset", "a", "--yes", "--android-apps", "on"]),
+                 ({"action": "open-app", "name": "a", "package": "com.android.vending"}, ["--open-app", "a", "--package", "com.android.vending"]),
+                 ({"action": "open-app", "name": "a", "package": "--yes"}, None), ({"action": "open-app", "name": "a", "package": "a.b;id"}, None), ({"action": "open-app", "name": "a"}, None),
                  ({"action": "add", "type": "chromebook", "memory": "4;id"}, None), ({"action": "add", "type": "toaster"}, None),
                  ({"action": "upgrade", "name": "a", "android": "37.2"}, ["--upgrade", "a", "--android", "37.2"]), ({"action": "upgrade", "name": "a", "android": "37;id"}, None),
                  ({"action": "clone", "name": "a", "new_name": "--yes"}, None), ({"action": "rename", "name": "a", "new_name": "b"}, ["--rename", "a", "--new-name", "b"]),

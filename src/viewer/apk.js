@@ -50,6 +50,26 @@ async function send(file, writer, sent, signal) {
   }
 }
 
+// To a Chromebook's Android there is no adb: the files go through the manager, one after another in one request.
+export async function upload(name, files, onProgress = () => {}, signal = undefined) {
+  await checkFiles(files);
+  signal?.throwIfAborted();
+  const { status, said } = await new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();   // unlike fetch, it tells how much was sent
+    x.open("POST", `/api/apk?name=${encodeURIComponent(name)}&sizes=${files.map((f) => f.size).join(",")}`);
+    x.setRequestHeader("X-Requested-With", "aemu");
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = (e) => { if (e.total) onProgress(e.loaded / e.total); };
+    x.onload = () => { let said; try { said = JSON.parse(x.responseText).error; } catch { said = ""; } resolve({ status: x.status, said }); };
+    x.onerror = () => reject(new Error("The connection to the manager broke off."));
+    x.onabort = () => reject(signal?.reason ?? new Error("Cancelled."));
+    signal?.addEventListener("abort", () => x.abort(), { once: true });
+    x.send(new Blob(files));
+  });
+  if (status === 200) return;
+  throw new Error(status === 401 ? "Signed out: reload this page." : /INSTALL_|Failure|Failed to parse/.test(said) ? whyNot(said) : said || `The manager answered ${status}.`);
+}
+
 // Several files are the parts of one app. onProgress(0 to 1). An aborted signal stops it, until Android has all of it.
 export async function install(adb, files, onProgress = () => {}, signal = undefined) {
   await checkFiles(files);

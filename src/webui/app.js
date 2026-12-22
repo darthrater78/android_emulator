@@ -15,7 +15,7 @@ let viewerFailed = null;          // name of a device whose viewer that failed; 
 // changed, so the screen and the log panel don't reset on every poll.
 function viewKey(inst) {
   if (!inst) return "none";
-  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb", "chromeos", "chromeos_new", "linux_updates"];
+  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb", "chromeos", "chromeos_new", "linux_updates", "android_apps", "debian"];
   return JSON.stringify([f.map((k) => inst[k]), S.settings?.dns, panelOpen, panelTab, busy()]);
 }
 
@@ -138,7 +138,7 @@ function placeHead(inst, running, dis) {
       btn(label, deviceAction(inst, "profile", { profile: id }), "btn segment", { disabled: dis, "aria-pressed": id === now ? "true" : "false" }))),
     forceDns(dis),
     el("div", { class: "tools" },
-      running && isChromebook(inst) ? [btn("Launcher", () => viewer?.handle?.press("launcher")), btn("Full screen", fullScreen)] : null,
+      running && isChromebook(inst) ? [btn("Launcher", () => viewer?.handle?.press("launcher")), btn("All windows", () => viewer?.handle?.press("overview")), inst.android_apps ? btn("Android apps", () => androidAppsDialog(inst)) : null, btn("Full screen", fullScreen)] : null,
       running && !isChromebook(inst) ? [...(inst.type === "desktop" ? NAV.map(press) : []),
         btn(`Keyboard ${inst.keyboard_hidden ? "off" : "on"}`, deviceAction(inst, "keyboard", { show: Boolean(inst.keyboard_hidden) }), "btn",
           { "aria-pressed": inst.keyboard_hidden ? "false" : "true", title: "Android's on-screen keyboard: off whenever a device starts. Typing from your computer always works." }),
@@ -169,7 +169,10 @@ function controlsTab(inst, running, dis) {
   if (!running) return [el("p", { class: "muted small" }, "Start the device to use its controls.")];
   const h = () => viewer?.handle;
   if (isChromebook(inst)) {
-    return [group("Open on the Chromebook", doRow("Launcher", () => h()?.press("launcher"), "Its apps and search")),
+    return [group("Open on the Chromebook", doRow("Launcher", () => h()?.press("launcher"), "Its apps and search"),
+      doRow("All windows", () => h()?.press("overview"), "Shows every open window, to pick one"),
+      inst.android_apps ? openRow("Android apps", null, () => androidAppsDialog(inst), { hint: "The Play Store and the apps from it" }) : null),
+      inst.android_apps ? group("Apps", openRow("Install an Android app", null, () => apkDialog(inst), { hint: "From an APK file, or drop one on the screen" })) : null,
       el("p", { class: "muted small" }, "Copy and paste work between this browser and the Chromebook while you use its screen.")];
   }
   return [
@@ -198,7 +201,7 @@ function manageTab(inst, dis) {
         openRow("Linux updates", n ? `${n} waiting` : n === 0 ? "None" : null, () => bookUpdateDialog(inst, "linux"), { disabled: off, hint: first || "Security updates install by themselves" }),
         openRow("ChromeOS", inst.chromeos_new ? "Update" : null, () => bookUpdateDialog(inst, "chromeos"), { disabled: off, hint: inst.chromeos_new ? `${inst.chromeos.replace("ChromeOS ", "")}, a newer tested one is out` : inst.chromeos })),
       group("Chrome", openRow("Extensions", null, () => bookExtensionDialog(inst), { disabled: dis, hint: "Add one by its ID and update URL" })),
-      group("Hardware", openRow("Memory and cores", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores` })),
+      group("Hardware and Android", openRow("Memory, cores and Android apps", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores, Android apps ${inst.android_apps ? "on" : "off"}` })),
       group("Starting",
         switchRow("Start with this Mac", inst.autostart, deviceAction(inst, "autostart", { on: !inst.autostart }), "Off: only when you press Start")),
       copiesGroup(inst, dis),
@@ -350,7 +353,7 @@ async function startViewer(inst, screen) {
     if (isChromebook(inst)) {
       const { start } = await import("/chromebook.js");   // loaded when the first Chromebook is opened
       if (viewer !== token) return;
-      const handle = await start(screen, { path: `/ws/screen/${inst.name}`, ...status });
+      const handle = await start(screen, { path: `/ws/screen/${inst.name}`, android: inst.android_apps, ...status });
       if (viewer !== token) { handle.stop(); return; }
       token.handle = handle;
       retries = 0;
@@ -435,21 +438,59 @@ function apkDialog(inst, dropped) {
     const send = $("#dlg button[type=submit]");
     send.disabled = true;
     bar.hidden = false;
-    const cancel = new AbortController();   // closing the window stops it
+    const cancel = new AbortController();   // closing the window stops it, until Android has all of it
     $("#dlg").addEventListener("close", () => cancel.abort(new Error("Cancelled.")), { once: true });
     try {
-      await window.AemuVideo.installApk(dropped || [...files.files], { serial: inst.serial, signal: cancel.signal, onProgress: (x) => {
+      const video = window.AemuVideo, book = isChromebook(inst);
+      await (book ? video.uploadApk : video.installApk)(dropped || [...files.files], { name: inst.name, serial: inst.serial, signal: cancel.signal, onProgress: (x) => {
         bar.value = x;
-        const now = x < 1 ? `Sending it to ${inst.name}: ${Math.floor(x * 100)}%` : "Android is installing it…";
+        const now = x < 1 ? `Sending it to ${inst.name}: ${Math.floor(x * 100)}%` : "Android is installing it… This can't be stopped any more.";
         if (say.textContent !== now) say.textContent = now;   // read out once
       } });
     } catch (e) { bar.hidden = true; say.textContent = ""; send.disabled = false; throw e; }
-    toast(`Installed on ${inst.name}. You find it among its apps.`);
+    toast(`Installed on ${inst.name}. You find it ${isChromebook(inst) ? "under Android apps" : "among its apps"}.`);
   });
 }
 
+// ChromeOS's own shelf and launcher don't know Android's apps, so they open from here, each in a window of its own.
+const PLAY_STORE = "com.android.vending";
+async function androidAppsDialog(inst) {
+  const rows = el("div", { class: "rows" }, el("p", { class: "hint", role: "status" }, "Asking Android for its apps…")), google = el("div", {});
+  dialog(`Android apps on ${inst.name}`, [rows, google], null, null);
+  const mine = rows.closest("dialog"), load = async () => {
+    let got;
+    if (!rows.isConnected || !mine?.open) return;
+    try { got = await api(`/api/android-apps?name=${encodeURIComponent(inst.name)}`); }
+    catch (e) {
+      if (!rows.isConnected || !mine?.open) return;
+      const starting = /still starting/.test(e.message);   // it follows ChromeOS by up to a minute
+      rows.replaceChildren(el("p", { class: starting ? "hint" : "error", role: "status" }, e.message));
+      if (starting) setTimeout(load, 3000);
+      return;
+    }
+    if (!rows.isConnected || !mine?.open) return;
+    const open = (x) => async () => { 
+      $("#dlg").close();
+      try {
+        const { output } = await api("/api/action", { action: "open-app", name: inst.name, package: x.package });
+        if (!/already open/.test(output)) { toast(`${x.name} is opening on ${inst.name}.`); return; }
+        toast(`${x.name} is already open: pick its window.`);   // ChromeOS doesn't let Android bring one to the front
+        if (viewer?.name === inst.name) viewer.handle?.press("overview");
+      } catch (e) { toast(e.message); }
+    };
+    const store = (x) => x.package !== PLAY_STORE;   // first in the list
+    rows.replaceChildren(...got.apps.toSorted((a, b) => store(a) - store(b)).map((x) => el("button", { class: "row-btn", type: "button", onclick: open(x) }, rowText(x.name))));
+    if (!got.apps.length) rows.replaceChildren(el("p", { class: "hint" }, "Android listed no apps. Try again in a moment."));
+    google.replaceChildren(el("p", { class: "hint" }, "If Google says this device isn't certified, register it once, with the Google account you use in it, at ",
+      el("a", { href: "https://www.google.com/android/uncertified/", target: "_blank", rel: "noopener" }, "google.com/android/uncertified"),
+      ...(got.id ? [". Its number is ", el("span", { class: "mono" }, got.id), ". Google can take a while; restart the Chromebook afterwards."]
+        : [". Its number appears here once the Play Store has been opened."])));
+  };
+  load();
+}
+
 // An APK dropped on the page goes to the device on screen.
-const dropTarget = () => (S?.instances || []).find((i) => i.name === selected && i.state === "active" && !isChromebook(i));
+const dropTarget = () => (S?.instances || []).find((i) => i.name === selected && i.state === "active" && (!isChromebook(i) || i.android_apps));
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
 $("#device-view").addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); const to = dropTarget(); e.dataTransfer.dropEffect = to ? "copy" : "none"; e.currentTarget.classList.toggle("drop", Boolean(to)); });
 $("#device-view").addEventListener("dragleave", (e) => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("drop"); });
@@ -478,7 +519,7 @@ const nameGroup = (inst, dis) => group("Name", openRow("Rename", null, () => ren
 function typeDialog() {
   const kinds = [["phone", TYPE_NAME.phone, "A Pixel-size screen, with the Play Store"], ["tablet", TYPE_NAME.tablet, "A large touch screen, with the Play Store"],
     ["desktop", TYPE_NAME.desktop, "Windows, a shelf and a mouse, with the Play Store"],
-    ["chromebook", TYPE_NAME.chromebook, "Not a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, with extensions. No Play Store"]];
+    ["chromebook", TYPE_NAME.chromebook, "Not a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, with extensions. Android apps and the Play Store if you want them"]];
   dialog("Add a device", [el("div", { class: "choices" }, kinds.map(([type, name, text]) => el("button", { class: "device", type: "button", onclick: () => (type === "chromebook" ? addChromebookDialog() : addDialog(type)) },
     icon(type), el("span", { class: "device-text" }, el("strong", {}, name), el("span", { class: "small muted" }, text)))))], null, null);
 }
@@ -516,11 +557,13 @@ const nameField = () => field("Name", el("input", { name: "name", placeholder: "
 function addChromebookDialog() {
   dialog("Add a virtual Chromebook", [
     el("p", { class: "hint" }, "This isn't a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, in a virtual machine. It opens without a Google account, and keeps its files, settings and extensions between starts, until you reset it."),
-    nameField(), memoryField(4), coresField(4),
+    nameField(),
+    androidField(false, "Adds Android 13 with Google's Play Store. Each app opens in a window of its own, from Android apps above the screen. Needs more memory, and about 1.3 GB more to download the first time."),
+    memoryField(4), coresField(4),
     field("Storage (GB)", el("input", { name: "size", type: "number", min: 12, max: 512, value: 20 }), "Takes up space only as it fills. Can only be changed with a reset."),
     profileField(),
     el("p", { class: "hint" }, "The first Chromebook downloads ChromeOS and Linux, about 1 GB. Later ones reuse most of it."),
-  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory"), profile: f.get("profile") }));
+  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory"), profile: f.get("profile"), android_apps: wantsAndroid(f) }));
 }
 
 async function addDialog(type) {
@@ -544,8 +587,8 @@ function bookUpdateDialog(inst, what) {
   const go = () => doAction({ action: `update-${what}`, name: inst.name });
   if (what === "linux") {
     dialog(`Linux updates on ${inst.name}`, [
-      el("p", {}, inst.linux_updates ? `${inst.linux_updates} update${inst.linux_updates === 1 ? " is" : "s are"} waiting.` : "None are waiting as far as it knows. This asks Debian again."),
-      el("p", { class: "hint" }, "Debian Linux runs underneath ChromeOS. Its security updates install by themselves once a day; this installs all others too. If there are any, the Chromebook restarts, so save your work in it first."),
+      el("p", {}, inst.linux_updates ? `${inst.linux_updates} update${inst.linux_updates === 1 ? " is" : "s are"} waiting.` : "None are waiting as far as it knows. This checks again."),
+      el("p", { class: "hint" }, "Linux runs underneath ChromeOS. Its security updates install by themselves once a day; this installs all others too. If there are any, the Chromebook restarts, so save your work in it first."),
     ], inst.linux_updates ? "Update and restart" : "Check and update", go);
     return;
   }
@@ -631,10 +674,11 @@ function resetDialog(inst) {
   dialog(`${book ? "Reset" : "Factory reset"} ${inst.name}`, [
     el("p", {}, book ? "Erases its files, settings and extensions, and installs ChromeOS again under the same name." : "Deletes its apps, Google sign-in and settings, then boots it fresh with the same name."),
     field(book ? "Storage (GB)" : "Android storage (GB)", el("input", { name: "size", type: "number", min: book ? 12 : 2, max: 512, value: inst.size_gb })),
+    book ? androidField(inst.android_apps, "They need at least 16 GB of storage. Adding them raises the memory to 8 GB.") : null,
     field(`Type ${inst.name} to confirm`, el("input", { name: "confirm", autocomplete: "off", required: true })),
   ], book ? "Reset" : "Factory reset", (f) => {
     if (f.get("confirm") !== inst.name) throw new Error(`Type ${inst.name} exactly.`);
-    return doAction({ action: "reset", name: inst.name, size: f.get("size"), confirm: f.get("confirm") });
+    return doAction({ action: "reset", name: inst.name, size: f.get("size"), confirm: f.get("confirm"), ...(book ? { android_apps: wantsAndroid(f) } : {}) });
   }, { danger: true });
 }
 

@@ -18,7 +18,7 @@ import {
   WebGLVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import { MaybeConsumable, PushReadableStream } from "@yume-chan/stream-extra";
-import { install } from "./apk.js";
+import { install, upload } from "./apk.js";
 import { wsUrl } from "./common.js";
 import { attachClipboard, attachKeyInput, attachPointerInput, sendKey } from "./input.js";
 
@@ -129,6 +129,9 @@ function createHandle({ scrcpy, decoder, adb, container, onError }) {
     },
   };
 }
+
+/** The same on a running Chromebook with Android. opts: { name, onProgress(0 to 1), signal } */
+export const uploadApk = (files, opts) => upload(opts.name, files, opts.onProgress, opts.signal);
 
 /** Installs an app on a running device. opts: { serial, adbPath, onProgress(0 to 1), signal }. Works without its screen open. */
 export async function installApk(files, opts) {

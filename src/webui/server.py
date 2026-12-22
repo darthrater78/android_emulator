@@ -14,6 +14,7 @@ Run with 'admin ...' it manages the sign-in data instead; aemu.py does that for 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -22,6 +23,7 @@ import os
 import re
 import secrets
 import selectors
+import signal
 import socket
 import ssl
 import struct
@@ -32,7 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import IO, Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
 
 VERSION = "@@VERSION@@"
@@ -73,11 +75,14 @@ SIZE_RE = re.compile(r"^([0-9]{3,4})x([0-9]{3,4})\Z")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_BODY = 65536
+MAX_APK = 8 * 1024 ** 3   # all files of one app together
+APK_TIME = 900   # s, for sending and installing it together. The VM gives up by itself a little earlier
 MAX_WS_MESSAGE = 16 * 1024 * 1024
 MAX_WS_BUFFER = 32 * 1024 * 1024
 
 lock = threading.Lock()
 auth_lock = threading.Lock()
+apk_busy: set[str] = set()   # Chromebooks an app is on its way to, one at a time each. Guarded by lock
 guess_lock = threading.Lock()   # password and code checks run one at a time, so parallel guesses can't outrun the limit
 sessions: dict[str, dict[str, Any]] = {}          # token -> {"exp": t, "full": bool}
 rescues: dict[str, float] = {}                    # break-glass cookie -> when it ends
@@ -473,6 +478,14 @@ class Req:
             raise ValueError(f"{label} must be between {lo} and {hi}.")
         return str(n)
 
+    def opt_switch(self, key: str, label: str) -> str | None:
+        v = self.data.get(key)
+        if v is None:
+            return None
+        if not isinstance(v, bool):
+            raise ValueError(f"{label} can only be on or off.")
+        return "on" if v else "off"
+
     def opt_other_name(self, key: str) -> str | None:
         v = str(self.data.get(key) or "").strip()
         if v and not NAME_RE.match(v):
@@ -490,10 +503,10 @@ class Req:
             raise ValueError(message)
 
     def device_options(self) -> list[str]:
-        """--data-size, --cores and (Chromebooks) --memory, for add and change."""
+        """--data-size, --cores and (Chromebooks) --memory and --android-apps, for add and change."""
         pairs = [("--data-size", self.opt_int("size", 2, 512, "Storage")),
                  ("--cores", self.opt_int("cores", 1, os.cpu_count() or 1, "CPU cores")),
-                 ("--memory", self.opt_int("memory", 3, 64, "Memory"))]
+                 ("--memory", self.opt_int("memory", 3, 64, "Memory")), ("--android-apps", self.opt_switch("android_apps", "Android apps"))]
         return [x for flag, value in pairs if value for x in (flag, value)]
 
 
@@ -501,6 +514,8 @@ EXTENSION_RE = re.compile(r"^(?:https://chromewebstore\.google\.com/detail/(?:[^
 UPDATE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?/[A-Za-z0-9._~/?=&%+-]{0,300}\Z")   # as in src/macos/aemu.py
 LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,40}\Z")   # as in src/macos/aemu.py
 STORE_UPDATES = "https://clients2.google.com/service/update2/crx"
+PACKAGE_RE = re.compile(r"^(?=.{3,200}\Z)[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\Z")   # as in src/macos/aemu.py
+APK_SIZES_RE = re.compile(r"^[1-9]\d{0,10}(?:,[1-9]\d{0,10}){0,63}\Z")                     # as in src/macos/aemu.py
 VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")   # an Android API level, such as 37.2
 NET_PROFILES = ("home", "outside", "restricted", "offline")   # as in src/macos/aemu.py
 WINDOWS = ("minimized", "hidden", "normal")                   # as in src/macos/aemu.py
@@ -633,8 +648,15 @@ def act_change(r: Req) -> Action:
 def act_reset(r: Req) -> Action:
     n = r.name()
     r.confirmed(n, "Type the device's name to confirm.")
-    size = r.opt_int("size", 2, 512, "Storage")
-    return "job", ["--reset", n, "--yes"] + (["--data-size", size] if size else []), f"Factory reset {n}"
+    size, android = r.opt_int("size", 2, 512, "Storage"), r.opt_switch("android_apps", "Android apps")
+    return "job", ["--reset", n, "--yes"] + (["--data-size", size] if size else []) + (["--android-apps", android] if android else []), f"Factory reset {n}"
+
+
+def act_open_app(r: Req) -> Action:
+    n, package = r.name(), str(r.data.get("package") or "")
+    if not PACKAGE_RE.match(package):
+        raise ValueError("Choose an app from the list.")
+    return "quick", ["--open-app", n, "--package", package], f"Open {package} on {n}"
 
 
 def act_remove(r: Req) -> Action:
@@ -771,6 +793,7 @@ ACTIONS = {
     "book-extension": act_book_extension,
     "remove-extension": act_remove_extension,
     "forget-extension": act_forget_extension,
+    "open-app": act_open_app,
     "profile": act_profile,
     "upgrade": act_upgrade,
     "snapshot": act_snapshot,
@@ -1161,7 +1184,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         lengths = self.headers.get_all("Content-Length") or []
         n = lengths[0].strip() if lengths else "0"
-        if self.headers.get("Transfer-Encoding") or len(lengths) > 1 or not (n.isascii() and n.isdigit()):
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1 or not (n.isascii() and n.isdigit()):
             self.close_connection = True
             self.send(400, {"error": "Bad request"})
             return False
@@ -1308,7 +1331,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- this Mac only, no sign-in
     def not_this_mac(self) -> None:
         self.plain_page("This Mac only", f"""<p>This page opens only in a browser on the Mac that runs the devices, at
-<code>https://localhost:{BIND_PORT}/local</code></p><p><a href="/">Go to the devices</a></p>""", 403)
+<code>https://127.0.0.1:{BIND_PORT}/local</code></p><p><a href="/">Go to the devices</a></p>""", 403)
 
     def local_route(self, route: Any) -> None:
         if not self.is_local():
@@ -1371,6 +1394,13 @@ class Handler(BaseHTTPRequestHandler):
         code, out, err = setup(["--extensions", n, "--json"], timeout=60)
         return self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
 
+    def get_android_apps(self) -> None:
+        n = (parse_qs(urlparse(self.path).query).get("name") or [""])[0]
+        if not NAME_RE.match(n):
+            return self.send(400, {"error": "Bad request"})
+        code, out, err = setup(["--apps", n, "--json"], timeout=120)
+        return self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip().removeprefix("Error: ")})
+
     def get_saved_extensions(self) -> None:
         code, out, err = setup(["--saved-extensions", "--json"])
         self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
@@ -1396,7 +1426,7 @@ class Handler(BaseHTTPRequestHandler):
     GET_ROUTES: dict[str, Any] = {
         "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/chromebook.js": get_static, "/scrcpy-server": get_scrcpy_server,
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs,
-        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/saved-extensions": get_saved_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
+        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/android-apps": get_android_apps, "/api/saved-extensions": get_saved_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
     }
     LOCAL_GET_ROUTES: dict[str, Any] = {
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs, "/api/diagnostics": get_diagnostics, "/api/updates": get_updates,
@@ -1424,7 +1454,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.rescue_submit()
         local = path.startswith("/local/")
         if not local and not self.full_session():
-            return self.send(401, {"error": "Signed out"})
+            return self.refuse_apk(401, "Signed out") if path == "/api/apk" else self.send(401, {"error": "Signed out"})
+        if path == "/api/apk":
+            return self.post_apk()
         if self.headers.get("X-Requested-With") != "aemu" or "application/json" not in self.headers.get("Content-Type", ""):
             return self.send(403, {"error": "Refused"})
         if path == "/local/api/unlock":
@@ -1465,6 +1497,92 @@ class Handler(BaseHTTPRequestHandler):
         if not start_job(title, args):
             return self.send(409, {"error": "Another job is still running. Wait for it to finish."})
         return self.send(202, {"ok": True, "job": True})
+
+    def post_apk(self) -> None:
+        """An app for a Chromebook's Android: the body is its APK files, one after another. It goes straight through to
+        Android's installer in the VM, a piece at a time: nothing of it is stored on the Mac."""
+        if self.headers.get("X-Requested-With") != "aemu" or self.headers.get("Content-Type") != "application/octet-stream":
+            return self.send(403, {"error": "Refused"})
+        q = parse_qs(urlparse(self.path).query)
+        n, sizes = (q.get("name") or [""])[0], (q.get("sizes") or [""])[0]
+        if not NAME_RE.match(n) or not APK_SIZES_RE.match(sizes) or sum(int(x) for x in sizes.split(",")) != self.unread:
+            return self.send(400, {"error": "Bad request"})
+        if self.unread > MAX_APK:
+            return self.refuse_apk(413, "That app is too large.")
+        with lock:
+            busy = n in apk_busy
+            apk_busy.add(n)
+        if busy:
+            return self.refuse_apk(409, "Another app is being installed there. Wait for it to finish.")
+        try:
+            code, said = self.pass_on([SETUP, "--install-apk", n, "--apk-sizes", sizes])
+        finally:
+            with lock:
+                apk_busy.discard(n)
+        if code is None:   # the browser broke off: nobody is listening any more
+            self.close_connection = True
+            return None
+        return self.send(200, {"ok": True}) if code == 0 else self.refuse_apk(502, said.removeprefix("Error: ") or f"exit {code}")
+
+    def refuse_apk(self, code: int, error: str) -> None:
+        """Answers before all of the app has arrived. A browser that is still sending only sees the answer if some more is read."""
+        left, self.unread, self.close_connection = self.unread, 0, True
+        self.send(code, {"error": error})
+        end = time.monotonic() + 2
+        with contextlib.suppress(OSError):
+            while left > 0 and (rest := end - time.monotonic()) > 0:
+                self.connection.settimeout(rest)
+                part = self.rfile.read1(min(65536, left))
+                if not part:
+                    break
+                left -= len(part)
+
+    def pass_on(self, cmd: list[str]) -> tuple[int | None, str]:
+        """Runs cmd with the request's body as its input. Its answer, or None if the browser broke off before the end:
+        then cmd is stopped."""
+        with tempfile.TemporaryFile() as answer:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=answer, stderr=subprocess.STDOUT, start_new_session=True)
+            assert p.stdin is not None
+
+            def end() -> None:   # with the programs it started. Breaks its pipe too, which may be what this waits for
+                with contextlib.suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+            late = threading.Timer(APK_TIME, end)
+            late.start()
+            try:
+                gone = not self.feed(p.stdin)
+                with contextlib.suppress(OSError):
+                    p.stdin.close()   # an app that broke off: Android is told, and gets a moment to forget it
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(timeout=5 if gone else None)   # with all of it, Android goes on, whether or not the browser stays
+            finally:
+                late.cancel()
+                if p.poll() is None:
+                    end()
+                p.wait()
+            if gone:
+                return None, ""
+            if p.returncode == -signal.SIGKILL:
+                return 124, "Android didn't finish installing it in time."
+            answer.seek(0)
+            return p.returncode, clean(answer.read(65536).decode(errors="replace")).strip()
+
+    def feed(self, pipe: IO[bytes]) -> bool:
+        """The request's body into the pipe, until its reader has had enough. False if the browser broke off."""
+        while self.unread:
+            try:
+                part = self.rfile.read1(min(65536, self.unread))
+            except OSError:
+                return False
+            if not part:
+                return False
+            self.unread -= len(part)
+            try:
+                pipe.write(part)
+                pipe.flush()
+            except OSError:
+                return True
+        return True
 
     def post_updates_check(self) -> None:
         data, err, is_busy = run_update_check()

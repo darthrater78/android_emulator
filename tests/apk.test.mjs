@@ -1,7 +1,7 @@
 // Installing APK files, against a stand-in for the device's package installer.
 import { build } from "esbuild";
 const out = await build({ entryPoints: ["src/viewer/apk.js"], bundle: true, format: "esm", write: false });
-const { install, whyNot } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString("base64")}`);
+const { install, upload, whyNot } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString("base64")}`);
 
 let failed = 0;
 const is = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) { failed++; console.log(`FAIL ${what}: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`); } };
@@ -57,5 +57,28 @@ for (const [name, file, re] of [["a bundle", apk("app.xapk"), /Unpack it/], ["no
 }
 await fails("no file", () => install(device(), []), /Choose/);
 is("an unknown answer is shown", whyNot("something odd\n"), "Android didn't install it. It said: something odd");
+// To a Chromebook: everything in one request to the manager.
+let sent, reply = { status: 200, responseText: "{}" };
+globalThis.XMLHttpRequest = class {
+  upload = {}; headers = {};
+  open(method, url) { this.url = `${method} ${url}`; }
+  setRequestHeader(k, v) { this.headers[k] = v; }
+  send(body) { sent = { url: this.url, size: body.size, headers: this.headers }; if (reply === "hang") return; this.upload.onprogress({ loaded: 1, total: 2 }); Object.assign(this, reply); this.onload(); }
+  abort() { this.onabort(); }
+};
+seen = [];
+await upload("book", [apk("a.apk", 1000), apk("b.apk", 500)], (x) => seen.push(x));
+is("both files in one request", [sent.url, sent.size, sent.headers["Content-Type"], seen], ["POST /api/apk?name=book&sizes=1000,500", 1500, "application/octet-stream", [0.5]]);
+sent = null;
+await fails("not an APK", () => upload("book", [apk("a.apk", 1000, "no")]), /isn't an APK file/);
+is("so nothing is sent", sent, null);
+reply = { status: 502, responseText: JSON.stringify({ error: "Failure [INSTALL_FAILED_NO_MATCHING_ABIS]" }) };
+await fails("Android's reason", () => upload("book", [apk("a.apk")]), /another kind of processor/);
+reply = { status: 502, responseText: JSON.stringify({ error: "Android is still starting." }) };
+await fails("the manager's reason", () => upload("book", [apk("a.apk")]), /^Android is still starting\.$/);
+reply = "hang";
+const stop = new AbortController();
+setTimeout(() => stop.abort(new Error("Cancelled.")), 20);
+await fails("cancelled", () => upload("book", [apk("a.apk")], undefined, stop.signal), /Cancelled/);
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);

@@ -29,10 +29,10 @@
  * THE SOFTWARE.
  */
 import RFB from "@novnc/novnc";
-import { attachKeys, chord, LAUNCHER } from "./chromebook-keys.js";
+import { attachKeys, attachPointer, chord, LAUNCHER, OVERVIEW } from "./chromebook-keys.js";
 import { wsUrl } from "./common.js";
 
-/** Shows the screen in `container`. Returns { stop(), press(name) }. opts: { path, onStatus(text), onError(err) } */
+/** Shows the screen in `container`. Returns { stop(), press(name) }. opts: { path, android (has Android apps), onStatus(text), onError(err) } */
 export function start(container, opts) {
   const status = opts.onStatus || (() => {});
   return new Promise((resolve, reject) => {
@@ -43,10 +43,10 @@ export function start(container, opts) {
     rfb.background = "transparent";
     rfb.qualityLevel = 9;            // the connection is local: sharp text matters more than size
     rfb.compressionLevel = 1;
-    const detach = attachKeys(container, rfb);
+    const detachers = [attachKeys(container, rfb), ...(opts.android ? [attachPointer(container)] : [])], detach = () => { for (const off of detachers) off(); };
     let connected = false, stopped = false;
     const handle = {
-      press(name) { if (name === "launcher") { chord(rfb, [LAUNCHER]); rfb.focus(); } },   // so that typing searches in it
+      press(name) { chord(rfb, [name === "launcher" ? LAUNCHER : OVERVIEW]); rfb.focus(); },   // so that typing searches in the launcher
       async stop() { stopped = true; detach(); rfb.disconnect(); container.replaceChildren(); },
     };
     rfb.addEventListener("connect", () => {

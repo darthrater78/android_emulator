@@ -17,15 +17,15 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 |---|---|---|---|
 | **What it is** | Android 14 or later | Google's desktop Android, a preview | ChromeOS's desktop and browser, from Google's open-source build. Not a real Chromebook |
 | **Best for** | Android apps | Android apps in windows | Websites and extensions in ChromeOS |
-| **Play Store, Android apps** | Yes | Yes | **No** |
-| **Google account** | Yes | Yes | **No** |
+| **Play Store, Android apps** | Yes | Yes | If you turn them on: Android 13 |
+| **Google account** | Yes | Yes | Only in its Android apps |
 | **Chrome extensions** | **No** | Yes | Yes |
 | **Extensions from outside the Web Store** | **No** | Only locked in place | Yes |
 | **Network profiles** | Yes | Yes | Yes |
 | **Snapshots and clones** | Yes | Yes | Yes |
 | **Copy and paste** | Both ways | Only into it | Both ways |
 | **Rotate** | Yes | **No** | **No** |
-| **Memory** | 3 GB, tablet 4 GB | 4 GB | 4 GB, can be changed |
+| **Memory** | 3 GB, tablet 4 GB | 4 GB | 4 GB, with Android apps 8 GB. Can be changed |
 
 ### Limits worth knowing
 
@@ -53,7 +53,7 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 
 **You need** a Mac with Apple silicon (M1 or later). No admin rights, nothing to build.
 
-- **Disk:** about 10 GB for the first Android device, then 3 GB or more for each. A Chromebook takes about 5 GB.
+- **Disk:** about 10 GB for the first Android device, then 3 GB or more for each. A Chromebook takes about 5 GB, with Android apps about 9 GB.
 - **Memory:** only running devices use it. See the table above.
 
 **1. Paste this into Terminal** (in Applications > Utilities) and press Return:
@@ -87,7 +87,7 @@ Every version is installed and tried on fresh macOS 26 and 27 machines before it
 
 ### Use it from other computers
 
-1. On the Mac, open **Android emulator manager** (on the Desktop, in Spotlight, or in the Applications folder of your home folder), or `https://localhost:8443/local`.
+1. On the Mac, open **Android emulator manager** (on the Desktop, in Spotlight, or in the Applications folder of your home folder), or `https://127.0.0.1:8443/local`.
 2. Under **Address**, pick the Mac's network address and press **Move the manager**.
 3. On the other computer, open `https://<that address>:8443`.
 
@@ -149,7 +149,7 @@ It sets which servers devices are given. It doesn't stop an app that contacts a 
 
 It applies when a device next starts. If you had this app before the switch existed, it is on, because that is how it always worked.
 
-**Install an app from an APK file:** on a running phone, tablet or Android desktop, open **Controls > Install an app**, or drop the file on its screen. It has to be made for ARM processors (arm64-v8a), as most apps are. If an app comes in several APK files, choose them all; unpack an `.xapk` or `.apks` first. Android's own Play Protect may still refuse an app.
+**Install an app from an APK file:** on a running phone, tablet, Android desktop or Chromebook with Android apps, open **Controls > Install an app**, or drop the file on its screen. It has to be made for ARM processors (arm64-v8a), as most apps are. If an app comes in several APK files, choose them all; unpack an `.xapk` or `.apks` first. Android's own Play Protect may still refuse an app.
 
 **Rename** any device under **Manage**. Everything in it stays; if it is running, it restarts.
 
@@ -164,7 +164,7 @@ It applies when a device next starts. If you had this app before the switch exis
 
 ![A Chromebook in the browser, with a website open](docs/images/chromebook.webp)
 
-**This isn't a real Chromebook,** but as close as this app can get. You get ChromeOS's own desktop, browser and extensions, from Google's open-source build, running on a small Linux in a virtual machine. You don't get a Chromebook's hardware, a Google account, the Play Store or company management. The page and this README say "Chromebook" for short.
+**This isn't a real Chromebook,** but as close as this app can get. You get ChromeOS's own desktop, browser and extensions, from Google's open-source build, running on a small Linux in a virtual machine. You don't get a Chromebook's hardware, a Google account in ChromeOS or company management. Android apps are an option. The page and this README say "Chromebook" for short.
 
 **Add one** with **Add a device**, then **ChromeOS (virtual Chromebook)**. The first one downloads about 1 GB. It opens straight to the desktop, without an account, and keeps its files, settings and extensions until you press **Reset**.
 
@@ -176,6 +176,18 @@ It applies when a device next starts. If you had this app before the switch exis
 **Updates,** under Manage:
 - **Linux updates:** ChromeOS runs on a small Linux. Its security updates install by themselves once a day, and this installs the rest.
 - **ChromeOS:** moves to the newest version tested with this app. It never changes by itself.
+
+#### Android apps and the Play Store on a Chromebook
+
+Tick **Android apps and Play Store** when you add a Chromebook, or later under **Manage > Memory, cores and Android apps**. It is off by default. The first time downloads about 1.3 GB more.
+
+- **Open an app** with **Android apps** above the screen, not from ChromeOS's own launcher, which doesn't know them. Each app has a window of its own.
+- **Lost a window?** **All windows** shows every open one, to pick from.
+- **Android starts after ChromeOS,** and can take up to a minute.
+- **"This device isn't certified":** Google says that about Android versions it didn't approve itself, and this is one. **Android apps** shows the page and the number to register it with, once, using your own Google account. Google decides whether that works.
+- **What it is:** Android 13 from the [Waydroid](https://waydro.id) project (LineageOS with Google's apps), not from Google. Apps that check for an approved device, such as banking apps, can refuse to run. Apps made only for 32-bit processors don't run at all.
+- **Turning it off** keeps the apps and their data on the disk, for when you turn it on again. A **Reset** deletes them.
+- **Is your Chromebook from version 2026.12.22-2 or older?** Its Linux can't run Android. A **Reset** with the box ticked can add it, but deletes what is in it. Without a reset, it keeps working as it is.
 
 ### Chrome extensions
 
@@ -196,7 +208,7 @@ This guide has moved: [Pushing a Chrome extension to an Android desktop](docs/pu
 
 ## On the Mac itself
 
-**Android emulator manager** on the Mac opens settings and troubleshooting, and starts the manager first if it isn't running. The page is `https://localhost:8443/local`, **without a sign-in**. Type the whole address, with `https://` and `:8443`.
+**Android emulator manager** on the Mac opens settings and troubleshooting, and starts the manager first if it isn't running. The page is `https://127.0.0.1:8443/local`, **without a sign-in**. Type the whole address, with `https://` and `:8443`.
 
 - **You can** change the address, time zone and windows, start and stop devices, update, and read logs.
 - **You can't** see a device's screen, add a device or delete anything.
@@ -315,4 +327,4 @@ How each part works, what isn't covered, and what was fixed: **[SECURITY.md](SEC
 
 ## License
 
-[MIT](LICENSE). The robot, the typeface and the libraries bundled in the video player and the Chromebook screen (noVNC, MPL 2.0) keep their own terms; their license notices are at the end of each script. Lima, Debian and ChromeOS are downloaded from their makers, not part of this project.
+[MIT](LICENSE). The robot, the typeface and the libraries bundled in the video player and the Chromebook screen (noVNC, MPL 2.0) keep their own terms; their license notices are at the end of each script. Lima, Ubuntu, ChromeOS, Waydroid and its Android are downloaded from their makers, not part of this project.

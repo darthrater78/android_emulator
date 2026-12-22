@@ -2,6 +2,26 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [Unreleased]
+
+### Added
+- **Android apps and the Play Store on a Chromebook,** if you want them: tick the box when you add one, or later under Manage. Each app opens in a window of its own, from **Android apps** above the screen. Android 13, about 1.3 GB more to download the first time, and 8 GB of memory is best. It isn't a version Google approved, so some apps refuse to run and Google may ask you to register it. See [the README](README.md#android-apps-and-the-play-store-on-a-chromebook).
+- **Install an app from an APK file** on such a Chromebook too, or drop the file on its screen.
+- **All windows,** above a Chromebook's screen: shows every open window, to pick one.
+
+### Changed
+- New Chromebooks run on Ubuntu instead of Debian, because Debian's Linux can't run Android. Existing ones stay as they are. To add Android apps to one of those, reset it, which deletes what is in it.
+
+### Fixed
+- ChromeOS crashes less often while it starts, and starts again by itself if it does. Its crash reports, about 300 MB each, no longer pile up on the Chromebook's disk.
+- The first start of a new Chromebook could still fail when its Linux wasn't quite ready. It now waits for it.
+- The first start of a Chromebook briefly wanted more than 7 GB of memory, to keep a translation of ChromeOS for later. With less, Linux broke that off, and it was of no use. ChromeOS is now translated as it runs, and starts as fast.
+- If macOS's virtualization crashes while a Chromebook starts, the page says so at once, not after 10 minutes.
+- If the Mac loses power while it restores a snapshot, the device goes back to how it was, or has all of the snapshot, the next time it is used.
+- An update of this app that fails while it installs its own parts leaves the version you have working, and no longer runs at the same time as another change.
+- An update of this app no longer tries to download a phone's Android on a Mac that only has Chromebooks.
+- Links to this Mac's own page use `127.0.0.1` instead of `localhost`, which another program on the Mac could answer.
+
 ## [2026.12.22-2] - 2026-12-22
 
 ### Added
