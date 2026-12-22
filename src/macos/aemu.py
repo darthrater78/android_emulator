@@ -121,6 +121,7 @@ CHROMEOS_BUILD, CHROMEOS_VERSION = "1779628", "162.0.8232.0"
 CHROMEOS_SHA256 = "a12295c82f3acff893e53074d3dc23577c555dd26002d180e6ec256dbb870d43"
 CHROMEOS_URL = f"https://commondatastorage.googleapis.com/chromium-browser-snapshots/Linux_ChromiumOS_Full/{CHROMEOS_BUILD}/chrome-chromeos.zip"
 LIMA, LINUX, CHROMEOS_ZIP = CHROMEOS / f"lima-{LIMA_VER}", CHROMEOS / f"debian-{LINUX_VER}.qcow2", CHROMEOS / f"chromeos-{CHROMEOS_BUILD}.zip"
+LINUX_ROSETTA = Path("/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta")
 CHROMEBOOK = "chromebook"
 CHROMEBOOK_RAM, CHROMEBOOK_SIZE, CHROMEBOOK_MIN_SIZE = 4, 20, 12   # GB
 SOCKET_PATH_MAX = 103          # macOS takes no longer path for a Unix socket
@@ -972,6 +973,14 @@ def create_vm(d: dict[str, Any]) -> None:
         raise Fail(f"Couldn't create the Linux VM: {p.stderr.strip()[-400:]}")
 
 
+def need_rosetta() -> None:
+    """ChromeOS is only built for Intel processors. This is Rosetta's part for Linux VMs: a Mac can have it without the one for
+    Mac apps."""
+    if not LINUX_ROSETTA.exists():
+        raise Fail("A Chromebook needs Apple's Rosetta, which this Mac doesn't have yet. In Terminal, run: softwareupdate --install-rosetta "
+                   "Then add the Chromebook again.")
+
+
 def add_chromebook(a: argparse.Namespace) -> None:
     if a.android or (a.net_profile or "home") != "home":
         raise Fail("--android and --net-profile are for Android devices.")
@@ -986,6 +995,7 @@ def add_chromebook(a: argparse.Namespace) -> None:
              "size": checked_int(a.data_size, CHROMEBOOK_MIN_SIZE, 512, "Storage") or CHROMEBOOK_SIZE,
              "cores": checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or DEFAULT_CORES,
              "memory": checked_int(a.memory, 3, 64, "Memory") or CHROMEBOOK_RAM}
+        need_rosetta()
         install_chromebook_parts()
         create_vm(d)
         save_devices(devs + [d])

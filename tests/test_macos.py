@@ -288,6 +288,14 @@ class Backend(unittest.TestCase):
         self.m.cmd_cleanup()
         self.assertEqual(self.m.leftovers_json(), [])
 
+    def test_chromebook_says_when_rosetta_is_missing(self) -> None:
+        a = self.m.parser().parse_args(["--device", "chromebook", "--name", "b"])
+        with mock.patch.object(self.m, "RUN", Path("/tmp/r")), mock.patch.object(self.m, "VMS", Path("/tmp/v")), \
+                mock.patch.object(self.m, "LINUX_ROSETTA", self.base / "none"), mock.patch.object(self.m, "install_chromebook_parts") as parts:
+            with self.assertRaisesRegex(self.m.Fail, "--install-rosetta"):
+                self.m.dispatch(a)
+            parts.assert_not_called()
+
     def test_chromebook_name_must_fit_a_socket_path(self) -> None:
         a = self.m.parser().parse_args(["--device", "chromebook", "--name", "a" * 31])
         with mock.patch.object(self.m, "RUN", Path("/" + "x" * 70)), mock.patch.object(self.m, "install_chromebook_parts") as parts:

@@ -1,7 +1,7 @@
 ---
 version: alpha
 name: Android emulator manager — the device is where its network says it is
-description: An Android-flavoured home for virtual phones, tablets and desktops on one Mac. Each network has its own colour and robot.
+description: An Android-flavoured home for virtual phones, tablets, desktops and Chromebooks on one Mac. Each network has its own colour and robot.
 colors:
   primary: "#3DDC84"
   on-primary: "#06281A"
@@ -305,6 +305,8 @@ Plain, short labels in sentence case. The heading may play ("Out and about"); th
 ## Components
 
 - **Device frame:** `frame` with a 2px `frame-edge` line; takes the video's proportions, also when the device rotates. Back, Home and Recent apps are 60px pills in its base, on phones and tablets; a desktop has its shelf there, so they are icons in the heading.
+- **Chromebook:** the same frame as a desktop. It is always At home: no network switch, and Launcher and Full screen in the heading instead of Android's buttons. The robot stays, since the page is Android's.
+- **Release notes:** on the Updates screen, in a `side` box inside the card with a scroll of its own; headings, lists, bold, code and links only.
 - **Rows:** at least 58px, the whole row clickable: name, a hint or value under it, then an arrow if it opens a dialog or a switch if it is on or off.
 - **Focus:** 3px solid `text` around every control.
 - **Pictures** are in `art.svg`, coloured by the page's variables.
