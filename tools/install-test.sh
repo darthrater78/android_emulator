@@ -9,8 +9,8 @@ base="$HOME/Library/Application Support/android-emu"
 aemu="$base/bin/aemu"
 agents="$HOME/Library/LaunchAgents"
 url="https://127.0.0.1:8443"
-if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
-  echo "This test uninstalls android-emu at the end, so it only runs on GitHub's own machines." >&2
+if [ "${GITHUB_ACTIONS:-}" != true ] || { [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] && [ ! -e /opt/ci/throwaway ]; }; then
+  echo "This test uninstalls android-emu at the end, so it only runs on GitHub's own machines and in tools/mac-ci.py's VMs." >&2
   exit 1
 fi
 if [ -e "$base" ] || launchctl print "gui/$(id -u)/local.android-emu.manager" >/dev/null 2>&1; then

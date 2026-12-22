@@ -39,19 +39,28 @@ static int private4(uint32_t a) {   // host byte order
       || a >> 22 == 0x191 || a >> 28 >= 0xE;                                           // carrier NAT, multicast and above
 }
 
+#ifdef CI_VM   // no file that could be missing: always Outside
+static int profile(void) { return OUTSIDE; }
+#else
 static int profile(void) {
   struct stat st;
   int saved = errno, p = profile_file[0] && stat(profile_file, &st) == 0 ? (int)(st.st_size > OFFLINE ? OFFLINE : st.st_size) : HOME;
   errno = saved;
   return p;
 }
+#endif
 
+#ifdef CI_VM   // tools/mac-ci.py: a CI job has no business with any service of this Mac
+static int off_limits(uint16_t port) { (void)port; return 1; }
+#else
 static uint16_t manager_port(void) {
   struct stat st;
   int saved = errno, p = port_file[0] && stat(port_file, &st) == 0 && st.st_size > 0 && st.st_size < 65536 ? (int)st.st_size : 8443;
   errno = saved;
   return (uint16_t)p;
 }
+static int off_limits(uint16_t port) { return port == manager_port(); }
+#endif
 
 static int is_manager(const struct sockaddr *sa, socklen_t len) {
   uint32_t a;
@@ -68,7 +77,7 @@ static int is_manager(const struct sockaddr *sa, socklen_t len) {
     else if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) memcpy(&a, in6->sin6_addr.s6_addr + 12, 4), a = ntohl(a);
     else return 0;
   }
-  return (a >> 24 == 127 || a == 0) && ntohs(port) == manager_port();   // macOS takes 0.0.0.0 as loopback too
+  return (a >> 24 == 127 || a == 0) && off_limits(ntohs(port));   // macOS takes 0.0.0.0 as loopback too
 }
 
 static int is_web(int s, uint16_t port) {
@@ -122,13 +131,19 @@ static ssize_t f_sendmsg(int s, const struct msghdr *m, int fl) {
   return sendmsg(s, m, fl);
 }
 
-// Lima answers DNS for its VMs by asking macOS, whose own process then does the talking. Offline has to stop that here.
+// Lima answers DNS for its VMs by asking macOS, whose own process then does the talking. Offline has to stop that here,
+// and so does a CI job's VM, which asks its DNS servers itself.
+#ifdef CI_VM
+static int no_lookups(void) { return 1; }
+#else
+static int no_lookups(void) { return profile() == OFFLINE; }
+#endif
 static int f_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-  if (host && !(hints && hints->ai_flags & AI_NUMERICHOST) && profile() == OFFLINE) return EAI_NONAME;
+  if (host && !(hints && hints->ai_flags & AI_NUMERICHOST) && no_lookups()) return EAI_NONAME;
   return getaddrinfo(host, service, hints, res);
 }
 static int f_res_nsearch(res_state state, const char *name, int class, int type, u_char *answer, int len) {
-  if (profile() == OFFLINE) { h_errno = NO_RECOVERY; return -1; }
+  if (no_lookups()) { h_errno = NO_RECOVERY; return -1; }
   return res_nsearch(state, name, class, type, answer, len);
 }
 

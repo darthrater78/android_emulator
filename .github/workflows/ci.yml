@@ -14,6 +14,8 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Mac jobs run on GitHub's Macs, or with the repository variable MAC_CI=own on the owner's, in throwaway VMs (tools/mac-ci.py).
+# Pull requests from forks and by Dependabot always run on GitHub's.
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -39,9 +41,14 @@ jobs:
     needs: changes
     # Also when "changes" failed: a skipped check counts as passed on a pull request.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-15   # Apple silicon: the installer holds a small compiled library
+    runs-on: ${{ (vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('aemu-macos-15-{0}', github.run_id) || 'macos-15' }}   # Apple silicon: the installer holds a small compiled library
     timeout-minutes: 15
     steps:
+      - name: Stop if "changes" failed
+        env:
+          ARTIFACT: ${{ needs.changes.outputs.artifact }}
+        run: test -n "$ARTIFACT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -66,7 +73,7 @@ jobs:
           name: ${{ needs.changes.outputs.artifact }}
           path: dist/setup-android-emu-macos.sh
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90   # as long as it is there, these files don't need a Mac again
 
   install:
     # The installer from the job above, on Macs that have never had the app.
@@ -75,7 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('aemu-{0}-{1}', matrix.os, github.run_id) || matrix.os }}
     timeout-minutes: 15
     permissions:
       actions: read

@@ -63,7 +63,7 @@ jobs:
           bash tools/ci-changes.sh > found
           cat found
           if ! grep -q '^run=[0-9]' found; then
-            echo "::error::No CI run built and installed the files in ${GITHUB_SHA}, or its installer has expired. Start CI by hand on the default branch (workflow_dispatch), then re-run this."
+            echo "::error::No CI run built and installed the files in ${GITHUB_SHA}, or its installer has expired. If CI is still running, wait for it; if not, start it by hand on the default branch (workflow_dispatch). Then re-run this."
             exit 1
           fi
           grep -E '^(run|artifact)=' found >> "$GITHUB_OUTPUT"
