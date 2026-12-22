@@ -15,6 +15,7 @@ How this project was built with regard to security, in statements you can check 
   - Each one is a Linux virtual machine of its own ([Lima](https://github.com/lima-vm/lima), on Apple's virtualization), and that is the boundary. No folder of the Mac is shared with it, and nothing that listens in it appears on the Mac, except Lima's own SSH port, on `127.0.0.1` and for a key only this account has.
   - Its screen has no password of its own. It is a Unix socket in the VM, which Lima carries over SSH to a mode-600 socket in the app folder; the manager shows it only to a signed-in browser.
   - From a VM, the Mac's localhost is in reach at 192.168.5.2. The same network filter as Android's runs inside Lima and refuses the manager's port there. If it doesn't load, the Chromebook is stopped, and `/local` stays shut until it has. The Mac's other localhost services aren't covered.
+  - The network profiles work as for Android. Lima's own DNS server, which would answer past them from the Mac's settings, isn't used by the VM and is refused in Offline.
   - ChromeOS runs as a user without a password, `sudo` or capabilities, on a read-only system. Chrome's own sandbox separates its processes with namespaces, but its second layer (seccomp) doesn't work under Rosetta, so a hostile website has one wall less inside the VM than on a real Chromebook.
   - Extension IDs and update URLs are checked against an allow-list before they reach the VM.
 - **Break-glass access** needs the macOS account that installed this. `--break-glass` makes a random 256-bit link, of which only the SHA-256 hash is stored; it works once, within 15 minutes, on `127.0.0.1` only, and only the newest one counts. It reaches the browser through a mode-600 file, not a command line that other accounts could read. It can reset the sign-in but isn't one.
@@ -59,6 +60,7 @@ How this project was built with regard to security, in statements you can check 
 
 ## Changes
 
+- 2026-12-22, network profiles for Chromebooks (2026.12.22): Lima gave its VMs a second DNS server that answers from the Mac's settings. A Chromebook no longer uses it, and in Offline the network filter refuses its lookups too.
 - 2026-12-21, Chromebooks (2026.12.21-3): before they were added, a Lima VM was found to reach the Mac's localhost, the manager's page without a sign-in included. The network filter now runs inside Lima too, and a Chromebook doesn't run without it.
 - 2026-12-21, release notes on the Updates screen (2026.12.21-3): text from GitHub is shown as text only, never as HTML, and only its `https` links work.
 - 2026-12-21, the page for this Mac without a sign-in: before it was added, Android apps were found to reach the Mac's localhost through 10.0.2.2, so the network filter now refuses the manager's port in every profile, every device needs the filter to run, and the page stays shut otherwise. Break-glass access replaces the reset that opened the first-password form to the whole network.

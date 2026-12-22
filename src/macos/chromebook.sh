@@ -14,6 +14,10 @@ echo "Installing Linux packages..."
 mkdir -p /etc/systemd/resolved.conf.d
 printf '[Resolve]\nFallbackDNS=\nLLMNR=no\n' > /etc/systemd/resolved.conf.d/50-aemu.conf
 systemctl restart systemd-resolved
+# Lima's own DNS server comes along as a second one. It would answer from the Mac's settings, past the network profile.
+mkdir -p /etc/systemd/network/10-netplan-eth0.network.d
+printf '[DHCPv4]\nUseDNS=no\n[DHCPv6]\nUseDNS=no\n[IPv6AcceptRA]\nUseDNS=no\n' > /etc/systemd/network/10-netplan-eth0.network.d/50-aemu.conf
+networkctl reload && networkctl reconfigure eth0 && sleep 2
 
 # ChromeOS only comes for Intel processors: Rosetta runs it, with Debian's Intel libraries.
 dpkg --add-architecture amd64

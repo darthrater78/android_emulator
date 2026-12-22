@@ -15,7 +15,7 @@ let viewerFailed = null;          // name of a device whose viewer that failed; 
 function viewKey(inst) {
   if (!inst) return "none";
   const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb", "chromeos", "chromeos_new", "linux_updates"];
-  return JSON.stringify([f.map((k) => inst[k]), panelOpen, panelTab, busy()]);
+  return JSON.stringify([f.map((k) => inst[k]), S.settings?.dns, panelOpen, panelTab, busy()]);
 }
 
 function render(force = false) {
@@ -91,6 +91,15 @@ function navTile(inst, running) {
     el("button", { class: "btn nav-btn", type: "button", onclick: () => viewer?.handle?.press(key) }, icon(key), el("span", {}, label.split(" ")[0], label.includes(" ") ? el("span", { class: "nav-more" }, ` ${label.split(" ")[1]}`) : null))));
 }
 
+// For all devices, but beside the network switch, where people look for it. The link explains it: on hover, focus or tap.
+function forceDns(dis) {
+  const change = async ({ target }) => { if (!await doAction({ action: "dns", dns: target.checked ? "network" : "mac" })) target.checked = !target.checked; };
+  return el("div", { class: "dns" },
+    el("label", { class: "check" }, el("input", { type: "checkbox", id: "force-dns", checked: S.settings?.dns === "network", disabled: dis, onchange: change }), "Force internal DNS"),
+    el("button", { class: "why", type: "button", "aria-describedby": "dns-tip", onclick: (e) => e.currentTarget.focus(), onkeydown: (e) => { if (e.key === "Escape") e.currentTarget.blur(); } }, "What's this?"),
+    el("div", { class: "tip", id: "dns-tip", role: "tooltip" }, el("p", {}, DNS_WHY), el("p", {}, "It is one setting for all devices. A running device uses it after a restart.")));
+}
+
 // Where the device is, as far as its network goes, and what's used all the time. Everything else is in the details panel.
 function placeHead(inst, running, dis) {
   const press = ([key, label]) => el("button", { class: "btn btn-icon", type: "button", "aria-label": label, title: label,
@@ -98,8 +107,9 @@ function placeHead(inst, running, dis) {
   const [now, , text, where] = profileOf(inst);
   return el("header", { class: "place-head" },
     el("div", { class: "place-title" }, el("h2", {}, where), el("p", {}, `${inst.name} reaches ${text}.`)),
-    isChromebook(inst) ? null : el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
+    el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
       btn(label, deviceAction(inst, "profile", { profile: id }), "btn segment", { disabled: dis, "aria-pressed": id === now ? "true" : "false" }))),
+    forceDns(dis),
     el("div", { class: "tools" },
       running && isChromebook(inst) ? [btn("Launcher", () => viewer?.handle?.press("launcher")), btn("Full screen", fullScreen)] : null,
       running && !isChromebook(inst) ? [...(inst.type === "desktop" ? NAV.map(press) : []),
@@ -262,7 +272,7 @@ function renderDevice(inst) {
   if (!inst) {
     stopViewer();
     view.replaceChildren(el("div", { class: "place" }, art("shapes", "shapes"),
-      el("header", { class: "place-head" }, el("div", { class: "place-title" }, el("h2", {}, "No devices yet"), el("p", {}, "Add a phone, a tablet, an Android desktop or a Chromebook to start."))),
+      el("header", { class: "place-head" }, el("div", { class: "place-title" }, el("h2", {}, "No devices yet"), el("p", {}, "Add a phone, a tablet, an Android desktop or a virtual Chromebook to start."))),
       el("div", { class: "device-face" }, el("div", { class: "frame device-tablet" }, el("div", { class: "screen" }, el("div", { class: "screen-msg" },
         btn("Add a device", typeDialog, "btn btn-primary", { disabled: busy() }))), art("robot-home", "robot"), el("span", { class: "hand l" }), el("span", { class: "hand r" })))));
     return;
@@ -386,7 +396,7 @@ function cloneDialog(inst) {
 function typeDialog() {
   const kinds = [["phone", "Phone", "A Pixel-size screen, with the Play Store"], ["tablet", "Tablet", "A large touch screen, with the Play Store"],
     ["desktop", "Android desktop", "Windows, a shelf and a mouse, with the Play Store"],
-    ["chromebook", "Chromebook", "ChromeOS itself, with its own browser and extensions. No Play Store"]];
+    ["chromebook", "ChromeOS (virtual Chromebook)", "Not a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, with extensions. No Play Store"]];
   dialog("Add a device", [el("div", { class: "choices" }, kinds.map(([type, name, text]) => el("button", { class: "device", type: "button", onclick: () => (type === "chromebook" ? addChromebookDialog() : addDialog(type)) },
     icon(type), el("span", { class: "device-text" }, el("strong", {}, name), el("span", { class: "small muted" }, text)))))], null, null);
 }
@@ -422,12 +432,13 @@ const nameField = () => field("Name", el("input", { name: "name", placeholder: "
   "Lowercase letters, digits and dashes. Leave empty for the next free name.");
 
 function addChromebookDialog() {
-  dialog("Add a Chromebook", [
-    el("p", { class: "hint" }, "Opens straight to the ChromeOS desktop, without a Google account. It keeps its files, settings and extensions between starts, until you reset it."),
+  dialog("Add a virtual Chromebook", [
+    el("p", { class: "hint" }, "This isn't a real Chromebook, but as close as this app can get: ChromeOS's own desktop and browser, in a virtual machine. It opens without a Google account, and keeps its files, settings and extensions between starts, until you reset it."),
     nameField(), memoryField(4), coresField(4),
     field("Storage (GB)", el("input", { name: "size", type: "number", min: 12, max: 512, value: 20 }), "Takes up space only as it fills. Can only be changed with a reset."),
+    profileField(),
     el("p", { class: "hint" }, "The first Chromebook downloads ChromeOS and Linux, about 1 GB. Later ones reuse most of it."),
-  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory") }));
+  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory"), profile: f.get("profile") }));
 }
 
 async function addDialog(type) {

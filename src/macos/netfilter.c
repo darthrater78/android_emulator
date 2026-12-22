@@ -16,7 +16,9 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <resolv.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdint.h>
@@ -120,6 +122,16 @@ static ssize_t f_sendmsg(int s, const struct msghdr *m, int fl) {
   return sendmsg(s, m, fl);
 }
 
+// Lima answers DNS for its VMs by asking macOS, whose own process then does the talking. Offline has to stop that here.
+static int f_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+  if (host && !(hints && hints->ai_flags & AI_NUMERICHOST) && profile() == OFFLINE) return EAI_NONAME;
+  return getaddrinfo(host, service, hints, res);
+}
+static int f_res_nsearch(res_state state, const char *name, int class, int type, u_char *answer, int len) {
+  if (profile() == OFFLINE) { h_errno = NO_RECOVERY; return -1; }
+  return res_nsearch(state, name, class, type, answer, len);
+}
+
 #define INTERPOSE(mine, real) \
   __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *a, *b; } \
       swap_##real = {(const void *)(uintptr_t)&mine, (const void *)(uintptr_t)&real}
@@ -127,6 +139,8 @@ INTERPOSE(f_connect, connect);
 INTERPOSE(f_connectx, connectx);
 INTERPOSE(f_sendto, sendto);
 INTERPOSE(f_sendmsg, sendmsg);
+INTERPOSE(f_getaddrinfo, getaddrinfo);
+INTERPOSE(f_res_nsearch, res_9_nsearch);
 
 // The emulator reopens its window several times while it starts, so minimizing it once isn't enough. Its windows are
 // kept invisible for 6 seconds after the first one shows, then the main one goes to the Dock and all become visible again

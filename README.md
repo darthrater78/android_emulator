@@ -1,27 +1,27 @@
 # Android emulators and Chromebooks on a Mac, with a web manager
 
-[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.21-3) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
+[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
 
-Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets and desktops** with the Google Play Store, and for **Chromebooks**. You use them from any browser on your network.
+Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets and desktops** with the Google Play Store, and for **ChromeOS**, as virtual Chromebooks. You use them from any browser on your network.
 
 - **Watch and control** each device in the browser, with your own keyboard and mouse.
 - **Add, change, reset and remove** devices from the page.
-- **Pretend an Android device is somewhere else,** for example to test a VPN as if you were away from home.
+- **Pretend a device is somewhere else,** for example to test a VPN as if you were away from home.
 - **Update when you choose.** This app and Android never update by themselves.
 
 ![A virtual Android tablet in the browser, on the home network, with Android's Back, Home and Recent apps buttons under it](docs/images/home.webp)
 
 ## Which device do I need?
 
-| | Phone or tablet | Android desktop | Chromebook |
+| | Phone or tablet | Android desktop | ChromeOS (virtual Chromebook) |
 |---|---|---|---|
-| **What it is** | Android 14 or later | Google's desktop Android, a preview | ChromeOS, Google's open-source build |
+| **What it is** | Android 14 or later | Google's desktop Android, a preview | ChromeOS's desktop and browser, from Google's open-source build. Not a real Chromebook |
 | **Best for** | Android apps | Android apps in windows | Websites and extensions in ChromeOS |
 | **Play Store, Android apps** | Yes | Yes | **No** |
 | **Google account** | Yes | Yes | **No** |
 | **Chrome extensions** | **No** | Yes | Yes |
 | **Extensions from outside the Web Store** | **No** | Only locked in place | Yes |
-| **Network profiles** | Yes | Yes | **No**, always your home network |
+| **Network profiles** | Yes | Yes | Yes |
 | **Snapshots and clones** | Yes | Yes | **No** |
 | **Copy and paste** | Both ways | Only into it | Both ways |
 | **Rotate** | Yes | **No** | **No** |
@@ -42,7 +42,8 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 - The Play Store can replace its Chrome with one that can't run extensions. The page warns you, and [the guide](docs/pushing-an-extension.md#if-it-doesnt-work) says how to undo it.
 - Pasted text is typed in, so accents and symbols can get lost.
 
-**Chromebook**
+**ChromeOS (virtual Chromebook)**
+- **It isn't a real Chromebook,** but as close as this app can get ([what that means](#chromebooks)).
 - **Use it for testing, not for everyday browsing.** One layer of Chrome's sandbox doesn't work here ([details](SECURITY.md)).
 - A company can't enroll or manage it: it ignores Chrome policies.
 - It needs Apple's Rosetta, which Apple plans to end in a later macOS.
@@ -114,19 +115,39 @@ Pick a device on the left. Its screen is in the middle, and its options are on t
 
 ### Network profiles
 
-The switch above an Android device's screen changes what it can reach, at once. The page changes colour with it.
+The switch above a device's screen changes what it can reach, at once. The page changes colour with it.
 
-| Profile | What the device reaches |
-|---|---|
-| **Home LAN** | Everything |
-| **Outside** | The internet. Your own network only through a VPN app, as if you were away |
-| **Restricted** | Websites only, like a strict hotel Wi-Fi. VPNs that need UDP can't connect |
-| **Offline** | Nothing |
+| | Home LAN | Outside | Restricted | Offline |
+|---|---|---|---|---|
+| **As if you were** | at home | away, on mobile data | on a strict hotel Wi-Fi | in airplane mode |
+| Websites | Yes | Yes | Yes | **No** |
+| Other internet services | Yes | Yes | **No** | **No** |
+| Your home network | Yes | **No**, needs a VPN app | **No** | **No** |
+| DNS lookups, also on your own server | Yes | Yes | Yes | **No** |
+| VPNs that need UDP | Yes | Yes | **No** | **No** |
 
 ![A phone that is "out and about": it reaches the internet, but not the home network](docs/images/outside.webp)
 
-- Names still resolve through your own DNS server, so an internal name can resolve and then not connect.
+- **Outside and Restricted block private addresses** (RFC 1918: 10.x, 172.16 to 172.31 and 192.168.x), with one exception: the [DNS servers](#dns-servers) the device was given, on port 53 only. So lookups keep going through your own server, and nothing else on that server is in reach.
+- An internal name can therefore resolve and then not connect.
 - Reach a VPN server on this network by its public address.
+
+### DNS servers
+
+**Force internal DNS,** a checkbox by the network switch and in Settings, is for all devices:
+
+- **Off,** for a new install: devices use the DNS servers this Mac uses.
+- **On:** devices use only the servers your own network hands out (by DHCP), even if the Mac is set to others or a VPN on it brings its own.
+
+Turn it on if your network controls DNS, for example:
+
+- **Your firewall only lets DNS out through your own server.** A device that got an outside server from the Mac's settings, such as 1.1.1.1 or 8.8.8.8, couldn't look anything up, or would show up in the firewall's log.
+- **Your own server filters or logs lookups,** and devices shouldn't go around it.
+- **Your own server knows internal names** that outside servers don't.
+
+It sets which servers devices are given. It doesn't stop an app that contacts a DNS server of its own choice: blocking that is your firewall's job.
+
+It applies when a device next starts. If you had this app before the switch existed, it is on, because that is how it always worked.
 
 ### Android versions, snapshots and clones
 
@@ -139,7 +160,9 @@ The switch above an Android device's screen changes what it can reach, at once. 
 
 ![A Chromebook in the browser, with a website open](docs/images/chromebook.webp)
 
-**Add one** with **Add a device**, then **Chromebook**. The first one downloads about 1 GB. It opens straight to the desktop, without an account, and keeps its files, settings and extensions until you press **Reset**.
+**This isn't a real Chromebook,** but as close as this app can get. You get ChromeOS's own desktop, browser and extensions, from Google's open-source build, running on a small Linux in a virtual machine. You don't get a Chromebook's hardware, a Google account, the Play Store or company management. The page and this README say "Chromebook" for short.
+
+**Add one** with **Add a device**, then **ChromeOS (virtual Chromebook)**. The first one downloads about 1 GB. It opens straight to the desktop, without an account, and keeps its files, settings and extensions until you press **Reset**.
 
 - **Rosetta is missing?** The page tells you. Run `softwareupdate --install-rosetta` in Terminal, then add the Chromebook again.
 - **The first click does nothing?** That can happen right after the very first start. Click again.
@@ -205,7 +228,7 @@ adb devices        # in a second terminal
 <details>
 <summary><b>VPN apps and DNS in Android</b></summary>
 
-- Android uses the DNS servers your network gave the Mac, read each time a device starts. Restart the device after changing networks. A VPN app can set its own while it is connected.
+- [Which DNS servers](#dns-servers) a device uses is read each time it starts. Restart the device after changing networks. A VPN app can set its own while it is connected.
 - The images have `/dev/tun`, IPsec/IKEv2 and WireGuard support. TCP and UDP go out through the Mac's connection (NAT).
 - VPN types that need raw GRE or ESP (PPTP, old IPsec setups) aren't expected to work behind that NAT.
 </details>

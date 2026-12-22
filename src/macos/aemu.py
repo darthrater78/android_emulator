@@ -82,6 +82,7 @@ DEF_TZ = "America/New_York"
 DEF_WEBUI_IP = "127.0.0.1"
 DEF_WEBUI_PORT = 8443
 WINDOWS = ("minimized", "hidden", "normal")   # a device's window on this Mac: in the Dock, none at all, or open
+DNS_MODES = ("mac", "network")   # which DNS servers devices get: those set on this Mac, or only those the network's DHCP gave it
 DEFAULT_SIZE = 6
 DEFAULT_CORES = 4
 MAX_SLOTS = 16
@@ -233,6 +234,8 @@ def settings() -> dict[str, Any]:
     s.setdefault("tz", DEF_TZ)
     s.setdefault("webui_ip", DEF_WEBUI_IP)
     s.setdefault("webui_port", DEF_WEBUI_PORT)
+    if s.get("dns") not in DNS_MODES:   # an install from before this setting keeps what it did
+        s["dns"] = "network" if SETTINGS_FILE.exists() else "mac"
     if s.get("windows") not in WINDOWS:
         s["windows"] = WINDOWS[0]
     return s
@@ -801,8 +804,19 @@ def dhcp_dns() -> list[str]:
     return []
 
 
+def mac_dns() -> list[str]:
+    """The DNS servers this Mac uses now, whether from its settings, a VPN or DHCP."""
+    first = run(["/usr/sbin/scutil", "--dns"], timeout=5).stdout.partition("resolver #2")[0]
+    return [ip for ip in re.findall(r"nameserver\[\d+\] : (\S+)", first) if IP_RE.match(ip)][:4]
+
+
+def device_dns() -> list[str]:
+    """What a device gets when it starts. Empty: it asks the Mac, which happens when no server is known."""
+    return dhcp_dns() if settings()["dns"] == "network" else mac_dns()
+
+
 def emulator_args(d: dict[str, Any], s: dict[str, Any], dns: list[str]) -> list[str]:
-    say(f"[android-emu] DNS: {', '.join(dns) or 'no DHCP servers found, using the Mac settings'}")
+    say(f"[android-emu] DNS: {', '.join(dns) or 'none found, using the Mac settings'}")
     return [str(SDK / "emulator/emulator"), "-avd", d["name"], "-port", str(console_port(d["slot"])),
             "-accel", "on", *(GPU_FROM_37 if api_of(image_of(d)) >= (37,) else GPU_BEFORE), "-no-audio", "-no-boot-anim", "-no-snapshot", "-no-metrics",
             "-timezone", s["tz"], *(["-no-window"] if s["windows"] == "hidden" else []),
@@ -855,7 +869,7 @@ def cmd_run(name: str) -> int:
     env["ANDROID_AVD_HOME"] = str(avd_home(name))
     serial = serial_of(d)
     say(f"[android-emu] booting {name} (adb: {serial}, window on this Mac)")
-    dns = dhcp_dns()
+    dns = device_dns()
     if not NETFILTER.exists():
         say("[android-emu] The network filter is missing: not starting.")
         return 0   # not a crash: launchd must not retry
@@ -943,6 +957,7 @@ def screen_socket(name: str) -> Path:
 
 def vm_config(d: dict[str, Any], dns: list[str]) -> dict[str, Any]:
     """Lima's settings for one Chromebook. No mounts, and nothing that listens in the VM appears on the Mac."""
+    dns = [ip for ip in dns if not ip.startswith("127.")]   # a server on the Mac itself: inside the VM that would be the VM
     return {
         "vmType": "vz", "arch": "aarch64", "images": [{"location": str(LINUX), "arch": "aarch64", "digest": f"sha256:{LINUX_SHA256}"}],
         "cpus": d.get("cores", DEFAULT_CORES), "memory": f"{d.get('memory', CHROMEBOOK_RAM)}GiB", "disk": f"{d['size']}GiB",
@@ -966,7 +981,7 @@ def create_vm(d: dict[str, Any]) -> None:
     shutil.rmtree(VMS / d["vm"], ignore_errors=True)
     with tempfile.TemporaryDirectory(dir=str(CHROMEOS), prefix=".tmp-") as tmp:
         config = Path(tmp) / "vm.yaml"
-        write_json(config, vm_config(d, dhcp_dns()))
+        write_json(config, vm_config(d, device_dns()))
         p = limactl(["create", f"--name={d['vm']}", str(config)], timeout=600)
     if p.returncode != 0:
         shutil.rmtree(VMS / d["vm"], ignore_errors=True)
@@ -982,8 +997,8 @@ def need_rosetta() -> None:
 
 
 def add_chromebook(a: argparse.Namespace) -> None:
-    if a.android or (a.net_profile or "home") != "home":
-        raise Fail("--android and --net-profile are for Android devices.")
+    if a.android:
+        raise Fail("--android is for Android devices.")
     with Lock():
         devs = devices()
         name = new_device_name(CHROMEBOOK, a.name, devs)
@@ -994,7 +1009,7 @@ def add_chromebook(a: argparse.Namespace) -> None:
         d = {"name": name, "type": CHROMEBOOK, "slot": free_slot(devs), "vm": vm,
              "size": checked_int(a.data_size, CHROMEBOOK_MIN_SIZE, 512, "Storage") or CHROMEBOOK_SIZE,
              "cores": checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or DEFAULT_CORES,
-             "memory": checked_int(a.memory, 3, 64, "Memory") or CHROMEBOOK_RAM}
+             "memory": checked_int(a.memory, 3, 64, "Memory") or CHROMEBOOK_RAM, "profile": a.net_profile or "home"}
         need_rosetta()
         install_chromebook_parts()
         create_vm(d)
@@ -1082,6 +1097,16 @@ def newer_chromeos(d: dict[str, Any]) -> bool:
     return build.isdigit() and int(build) < int(CHROMEOS_BUILD)
 
 
+def cut_connections(d: dict[str, Any]) -> None:
+    """Every open connection of the VM but Lima's own SSH one."""
+    in_vm_script(d, "ss -K -tu state connected '( sport != :22 )' >/dev/null; resolvectl flush-caches", 30)
+
+
+def need_internet(d: dict[str, Any]) -> None:
+    if profile_of(d) == "offline":
+        raise Fail(f"{d['name']} is Offline: pick another network profile first.")
+
+
 def running_chromebook(name: str) -> dict[str, Any]:
     d = find_device(name)
     if not is_chromebook(d):
@@ -1094,6 +1119,7 @@ def running_chromebook(name: str) -> dict[str, Any]:
 def cmd_update_linux(name: str) -> None:
     with Lock():
         d = running_chromebook(name)
+        need_internet(d)
         n = count_linux_updates(d, True)
         if not n:
             say(f"Linux on {name} is up to date.")
@@ -1133,7 +1159,7 @@ def check_chromebooks() -> list[dict[str, Any]]:
     out = []
     for d in devices():
         if is_chromebook(d):
-            if device_state(d) == "active":
+            if device_state(d) == "active" and profile_of(d) != "offline":
                 with contextlib.suppress(Fail, OSError, subprocess.SubprocessError):
                     count_linux_updates(d, True)
             out.append({"device": d["name"], **chromebook_updates(d)})
@@ -1190,6 +1216,8 @@ def add_chromebook_extension(name: str, ext: str, url: str | None) -> None:
     if not UPDATE_URL_RE.match(url):
         raise Fail("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
     with Lock():
+        if device_state(find_device(name)) == "active":
+            need_internet(find_device(name))
         d = change_extensions(name, lambda have: {**have, ext: url})
         if device_state(d) != "active":
             say(f"{name} installs {ext} at its next start.")
@@ -1260,14 +1288,15 @@ def run_chromebook(d: dict[str, Any]) -> int:
     if not NETFILTER.exists():
         say("[android-emu] The network filter is missing: not starting.")
         return 0
-    dns = dhcp_dns()
+    dns = device_dns()
     write_vm_config(d, dns)
+    say(f"[android-emu] network profile: {profile_of(d)}")
     say(f"[android-emu] starting {name} (Linux VM {d['vm']}, DNS: {', '.join(dns) or 'the Mac settings'})")
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
     screen_socket(name).unlink(missing_ok=True)
     # The same filter as Android's: from the VM, the Mac's loopback address is in reach (192.168.5.2), and with it the
     # manager's page that needs no sign-in.
-    env = {**os.environ, "LIMA_HOME": str(VMS), **filter_env({"name": name}, dns)}
+    env = {**os.environ, "LIMA_HOME": str(VMS), **filter_env(d, dns)}
     child = subprocess.Popen([str(LIMA / "bin/limactl"), "--tty=false", "start", "--foreground", d["vm"]], env=env, stdin=subprocess.DEVNULL)
     info = {"pid": child.pid, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "guard": True, "ready": False}
     write_json(RUN / f"{name}.json", info)
@@ -1449,7 +1478,7 @@ def cmd_change(a: argparse.Namespace) -> None:
         if running:
             stop(d)
         if is_chromebook(d):
-            write_vm_config(d, dhcp_dns())
+            write_vm_config(d, device_dns())
         else:
             prepare_avd(d)
         if running:
@@ -1515,6 +1544,10 @@ def cmd_profile(name: str, profile: str | None) -> None:
         if running and filter_mark(name).exists():
             set_profile_file(d)
             # Drops what is already connected, as when changing networks: open connections aren't checked again.
+            if is_chromebook(d):
+                cut_connections(d)
+                say(f"Network profile of {name}: {profile}.")
+                return
             adb_out(d, "cmd connectivity airplane-mode enable; sleep 1; cmd connectivity airplane-mode disable")
     say(f"Network profile of {name}: {profile}.")
 
@@ -2073,7 +2106,7 @@ def device_json(d: dict[str, Any]) -> dict[str, Any]:
     if is_chromebook(d):
         # No memory figure: macOS runs the VM in a process of its own that doesn't say whose it is.
         return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"], "state": device_state(d), "booted": True,
-                "data_mb": dir_mb(VMS / d["vm"]), "mem_mb": None, "since": run_info.get("since", ""), "profile": "home", "snapshots": [],
+                "data_mb": dir_mb(VMS / d["vm"]), "mem_mb": None, "since": run_info.get("since", ""), "profile": profile_of(d), "snapshots": [],
                 "cores": d.get("cores", DEFAULT_CORES), "memory_gb": d.get("memory", CHROMEBOOK_RAM), **chromebook_updates(d), "autostart": bool(d.get("autostart"))}
     return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"],
             "state": device_state(d), "booted": (avd_dir(d["name"]) / "userdata-qemu.img").exists(),
@@ -2101,7 +2134,7 @@ def leftovers_json() -> list[dict[str, Any]]:
 
 def status_json() -> dict[str, Any]:
     s = settings()
-    return {"version": VERSION, "settings": {"tz": s["tz"], "windows": s["windows"]},
+    return {"version": VERSION, "settings": {"tz": s["tz"], "windows": s["windows"], "dns": s["dns"]},
             "host": host_json(s), "busy": is_busy(),
             "instances": [device_json(d) for d in devices()], "leftovers": leftovers_json(),
             "webui": {"addresses": mac_addresses(), "installed": (AGENTS / f"{LABEL}.manager.plist").exists(),
@@ -2154,14 +2187,14 @@ def cmd_diagnostics() -> None:
 
 
 # ---------------------------------------------------------------- settings, cleanup, uninstall
-def cmd_settings(tz: str | None, windows: str | None, restart: bool) -> None:
+def cmd_settings(tz: str | None, windows: str | None, dns: str | None, restart: bool) -> None:
     if tz and (not TZ_RE.match(tz) or not Path("/usr/share/zoneinfo", tz).is_file()):
         raise Fail(f"Unknown time zone: {tz}")
     with Lock():
         s = settings()
-        s["tz"], s["windows"] = tz or s["tz"], windows or s["windows"]
+        s["tz"], s["windows"], s["dns"] = tz or s["tz"], windows or s["windows"], dns or s["dns"]
         write_json(SETTINGS_FILE, s)
-    say(f"Time zone {s['tz']}, device windows {s['windows']}; devices pick it up when they restart.")
+    say(f"Time zone {s['tz']}, device windows {s['windows']}, DNS servers {'of the network only' if s['dns'] == 'network' else 'of this Mac'}; devices pick it up when they restart.")
     if restart:
         cmd_service("restart", "all")
 
@@ -2546,7 +2579,7 @@ def parser() -> argparse.ArgumentParser:
     add("--web-ui-ip"), add("--web-ui-port")
     add("--list", action="store_true"), add("--json", action="store_true")
     add("--device", choices=sorted(KINDS)), add("--name"), add("--data-size"), add("--cores"), add("--memory", metavar="GB", help="for a Chromebook")
-    add("--net-profile", choices=NET_PROFILES, help="what Android can reach; with --device or --set-profile")
+    add("--net-profile", choices=NET_PROFILES, help="what a device can reach; with --device or --set-profile")
     add("--set-profile", metavar="NAME")
     add("--android", metavar="API", help="Android version for --device and --upgrade, for example 37.2 (default: the newest)")
     add("--android-versions", action="store_true"), add("--upgrade", metavar="NAME")
@@ -2569,6 +2602,7 @@ def parser() -> argparse.ArgumentParser:
     add("--tz"), add("--restart-devices", action="store_true")
     add("--check-updates", action="store_true"), add("--update-app", action="store_true"), add("--update-sdk", action="store_true")
     add("--update-linux", metavar="NAME", help="a Chromebook's Linux packages"), add("--update-chromeos", metavar="NAME", help="a Chromebook's ChromeOS")
+    add("--dns", choices=DNS_MODES, help="DNS servers devices use: the Mac's, or only those your network's DHCP hands out")
     add("--windows", choices=WINDOWS, help="how device windows start on this Mac")
     add("--set-address", action="store_true", help="move the manager to --web-ui-ip and/or --web-ui-port")
     add("--restart-manager", action="store_true"), add("--restart-manager-soon", action="store_true", help=argparse.SUPPRESS), add("--delay", action="store_true", help=argparse.SUPPRESS)
@@ -2584,7 +2618,7 @@ def need_yes(a: argparse.Namespace, what: str) -> None:
 
 # Options that name a device and only make sense for Android.
 ANDROID_ONLY = ("keyboard_on", "keyboard_off", "animations_on", "animations_off", "rotate", "display", "lock_extension", "unlock_extension",
-                "set_profile", "upgrade", "snapshot", "restore", "delete_snapshot", "clone")
+                "upgrade", "snapshot", "restore", "delete_snapshot", "clone")
 
 
 def dispatch(a: argparse.Namespace) -> int:
@@ -2616,7 +2650,7 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.restart_manager, lambda: cmd_restart_manager(a.delay)),
         (a.restart_manager_soon, restart_manager_later),
         (a.break_glass, cmd_break_glass),
-        (a.tz or a.windows, lambda: cmd_settings(a.tz, a.windows, a.restart == "all")),
+        (a.tz or a.windows or a.dns, lambda: cmd_settings(a.tz, a.windows, a.dns, a.restart == "all")),
         (a.start or a.stop or a.restart, lambda: cmd_service(
             "start" if a.start else "stop" if a.stop else "restart", a.start or a.stop or a.restart)),
         (a.device, lambda: cmd_add(a.device, a)),

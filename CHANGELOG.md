@@ -2,6 +2,18 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [2026.12.22] - 2026-12-22
+
+### Added
+- **Network profiles for Chromebooks:** Home LAN, Outside, Restricted and Offline, switched live above the screen, as on Android devices. The README explains the difference between them in a table.
+- **Force internal DNS,** a checkbox by the network switch, with an explanation, and in Settings: devices use only the DNS servers your own network hands out, even if the Mac is set to others. It is for networks that control DNS, for example with a firewall that blocks outside DNS servers. Until now they always did. It stays on if you update; a new install follows the Mac's own DNS settings.
+
+### Changed
+- The page and the README now say plainly that a Chromebook here isn't a real one, but as close as this app can get: ChromeOS's own desktop and browser in a virtual machine.
+
+### Fixed
+- A Chromebook could look names up with the DNS servers set on the Mac when your network's own didn't answer.
+
 ## [2026.12.21-3] - 2026-12-21
 
 ### Added
