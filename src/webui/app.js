@@ -98,7 +98,7 @@ function placeHead(inst, running, dis) {
   const [now, , text, where] = profileOf(inst);
   return el("header", { class: "place-head" },
     el("div", { class: "place-title" }, el("h2", {}, where), el("p", {}, `${inst.name} reaches ${text}.`)),
-    isChromebook(inst) ? null : el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
+    el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
       btn(label, deviceAction(inst, "profile", { profile: id }), "btn segment", { disabled: dis, "aria-pressed": id === now ? "true" : "false" }))),
     el("div", { class: "tools" },
       running && isChromebook(inst) ? [btn("Launcher", () => viewer?.handle?.press("launcher")), btn("Full screen", fullScreen)] : null,
@@ -426,8 +426,9 @@ function addChromebookDialog() {
     el("p", { class: "hint" }, "Opens straight to the ChromeOS desktop, without a Google account. It keeps its files, settings and extensions between starts, until you reset it."),
     nameField(), memoryField(4), coresField(4),
     field("Storage (GB)", el("input", { name: "size", type: "number", min: 12, max: 512, value: 20 }), "Takes up space only as it fills. Can only be changed with a reset."),
+    profileField(),
     el("p", { class: "hint" }, "The first Chromebook downloads ChromeOS and Linux, about 1 GB. Later ones reuse most of it."),
-  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory") }));
+  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory"), profile: f.get("profile") }));
 }
 
 async function addDialog(type) {

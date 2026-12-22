@@ -475,6 +475,7 @@ STORE_UPDATES = "https://clients2.google.com/service/update2/crx"
 VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")   # an Android API level, such as 37.2
 NET_PROFILES = ("home", "outside", "restricted", "offline")   # as in src/macos/aemu.py
 WINDOWS = ("minimized", "hidden", "normal")                   # as in src/macos/aemu.py
+DNS_MODES = ("mac", "network")                                # as in src/macos/aemu.py
 Action = tuple[str, list[str], str]   # ("quick" or "job", backend arguments, title)
 
 
@@ -588,9 +589,7 @@ def act_add(r: Req) -> Action:
         raise ValueError("Pick phone, tablet, desktop or chromebook.")
     new_name = r.opt_name()
     args = ["--device", kind] + (["--name", new_name] if new_name else []) + r.device_options()
-    if kind == "chromebook":
-        return "job", args, f"Add Chromebook {new_name or ''}".strip()
-    if version := r.opt_version():
+    if kind != "chromebook" and (version := r.opt_version()):
         args += ["--android", version]
     if r.data.get("profile") in NET_PROFILES[1:]:
         args += ["--net-profile", r.data["profile"]]
@@ -667,6 +666,10 @@ def act_settings(r: Req) -> Action:
         if windows not in WINDOWS:
             raise ValueError("Pick how device windows start.")
         args += ["--windows", windows]
+    if (dns := r.data.get("dns")) not in (None, ""):
+        if dns not in DNS_MODES:
+            raise ValueError("Pick which DNS servers devices use.")
+        args += ["--dns", dns]
     return "job", args + (["--restart", "all"] if r.data.get("restart") else []), "Save settings"
 
 

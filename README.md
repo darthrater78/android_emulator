@@ -6,7 +6,7 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 
 - **Watch and control** each device in the browser, with your own keyboard and mouse.
 - **Add, change, reset and remove** devices from the page.
-- **Pretend an Android device is somewhere else,** for example to test a VPN as if you were away from home.
+- **Pretend a device is somewhere else,** for example to test a VPN as if you were away from home.
 - **Update when you choose.** This app and Android never update by themselves.
 
 ![A virtual Android tablet in the browser, on the home network, with Android's Back, Home and Recent apps buttons under it](docs/images/home.webp)
@@ -21,7 +21,7 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 | **Google account** | Yes | Yes | **No** |
 | **Chrome extensions** | **No** | Yes | Yes |
 | **Extensions from outside the Web Store** | **No** | Only locked in place | Yes |
-| **Network profiles** | Yes | Yes | **No**, always your home network |
+| **Network profiles** | Yes | Yes | Yes |
 | **Snapshots and clones** | Yes | Yes | **No** |
 | **Copy and paste** | Both ways | Only into it | Both ways |
 | **Rotate** | Yes | **No** | **No** |
@@ -114,19 +114,29 @@ Pick a device on the left. Its screen is in the middle, and its options are on t
 
 ### Network profiles
 
-The switch above an Android device's screen changes what it can reach, at once. The page changes colour with it.
+The switch above a device's screen changes what it can reach, at once. The page changes colour with it.
 
-| Profile | What the device reaches |
-|---|---|
-| **Home LAN** | Everything |
-| **Outside** | The internet. Your own network only through a VPN app, as if you were away |
-| **Restricted** | Websites only, like a strict hotel Wi-Fi. VPNs that need UDP can't connect |
-| **Offline** | Nothing |
+| | Home LAN | Outside | Restricted | Offline |
+|---|---|---|---|---|
+| **As if you were** | at home | away, on mobile data | on a strict hotel Wi-Fi | in airplane mode |
+| Websites | Yes | Yes | Yes | **No** |
+| Other internet services | Yes | Yes | **No** | **No** |
+| Your home network | Yes | **No**, needs a VPN app | **No** | **No** |
+| VPNs that need UDP | Yes | Yes | **No** | **No** |
 
 ![A phone that is "out and about": it reaches the internet, but not the home network](docs/images/outside.webp)
 
-- Names still resolve through your own DNS server, so an internal name can resolve and then not connect.
+- Outside and Restricted still look names up, also with a DNS server on your own network. So an internal name can resolve and then not connect.
 - Reach a VPN server on this network by its public address.
+
+### DNS servers
+
+**Settings** has a switch, **Force internal DNS**, for all devices:
+
+- **Off,** for a new install: devices use the DNS servers this Mac uses.
+- **On:** devices use only the servers your own network hands out (by DHCP), even if the Mac is set to others or a VPN on it brings its own. Turn it on if your network has a DNS server of its own, for internal names or filtering.
+
+It applies when a device next starts. If you had this app before the switch existed, it is on, because that is how it always worked.
 
 ### Android versions, snapshots and clones
 
@@ -205,7 +215,7 @@ adb devices        # in a second terminal
 <details>
 <summary><b>VPN apps and DNS in Android</b></summary>
 
-- Android uses the DNS servers your network gave the Mac, read each time a device starts. Restart the device after changing networks. A VPN app can set its own while it is connected.
+- [Which DNS servers](#dns-servers) a device uses is read each time it starts. Restart the device after changing networks. A VPN app can set its own while it is connected.
 - The images have `/dev/tun`, IPsec/IKEv2 and WireGuard support. TCP and UDP go out through the Mac's connection (NAT).
 - VPN types that need raw GRE or ESP (PPTP, old IPsec setups) aren't expected to work behind that NAT.
 </details>

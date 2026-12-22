@@ -19,7 +19,7 @@ npx --no-install esbuild src/viewer/main.js --bundle --format=iife --global-name
   --target=chrome110,firefox130,safari17 --minify --legal-comments=eof --log-level=warning --outfile=build/viewer.js
 npx --no-install esbuild src/viewer/chromebook.js --bundle --format=esm \
   --target=chrome110,firefox130,safari17 --minify --legal-comments=eof --log-level=warning --outfile=build/chromebook.js
-clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -dynamiclib -install_name netfilter.dylib -lobjc \
+clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -dynamiclib -install_name netfilter.dylib -lobjc -lresolv \
   -o build/netfilter.dylib src/macos/netfilter.c
 
 python3 -I - "$VERSION" "$REPO_URL" <<'PY'

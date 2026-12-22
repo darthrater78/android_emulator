@@ -432,7 +432,11 @@ function settingsFields() {
       el("option", { value: id, selected: id === S?.settings?.windows }, label))), "How each device's own window starts. The browser view works with all of them."),
     field("Time zone (all devices)", el("input", { name: "tz", value: S?.settings?.tz || "", list: "zones", required: true })),
     el("datalist", { id: "zones" }, zones.map((z) => el("option", { value: z }))),
+    el("div", { class: "field" },
+      el("label", { class: "check" }, el("input", { type: "checkbox", name: "dns", value: "network", checked: S?.settings?.dns === "network", "aria-describedby": "dns-hint" }), "Force internal DNS"),
+      el("p", { class: "hint", id: "dns-hint" }, "On: devices look names up only with the DNS servers your own network hands out, even if this Mac is set to others or a VPN on it brings its own. ",
+        "For networks with a DNS server of their own, for internal names or filtering. Off: devices use whatever this Mac uses.")),
     el("label", { class: "check" }, el("input", { type: "checkbox", name: "restart", value: "1" }), "Restart all devices now to apply it (otherwise at their next start)"),
   ];
 }
-const saveSettings = (f) => doAction({ action: "settings", tz: f.get("tz"), windows: f.get("windows"), restart: f.get("restart") === "1" });
+const saveSettings = (f) => doAction({ action: "settings", tz: f.get("tz"), windows: f.get("windows"), dns: f.get("dns") || "mac", restart: f.get("restart") === "1" });

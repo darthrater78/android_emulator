@@ -141,7 +141,7 @@ class Backend(unittest.TestCase):
         self.m.APP.mkdir(parents=True)
         self.m.NETFILTER.touch()
         child = mock.Mock(pid=1, returncode=0, **{"poll.side_effect": [None, 0]})
-        with mock.patch.object(self.m.subprocess, "Popen", return_value=child) as popen, mock.patch.object(self.m, "dhcp_dns", return_value=[]), \
+        with mock.patch.object(self.m.subprocess, "Popen", return_value=child) as popen, mock.patch.object(self.m, "device_dns", return_value=[]), \
                 mock.patch.object(self.m, "require_filter"), mock.patch.object(self.m.signal, "signal"), mock.patch.object(self.m, "bring_up_chromebook"):
             self.assertEqual(self.m.run_chromebook(d), 1)   # it ended by itself
         env = popen.call_args.kwargs["env"]
@@ -264,9 +264,29 @@ class Backend(unittest.TestCase):
             self.assertEqual(self.m.device_json(d)["linux_updates"], 0)
             self.assertEqual(self.m.check_chromebooks()[0]["linux_updates"], 1)
 
+    def test_chromebook_network_profile(self) -> None:
+        self.chromebook()
+        self.m.RUN.mkdir(parents=True, exist_ok=True)
+        self.m.APP.mkdir(parents=True, exist_ok=True)
+        self.m.NETFILTER.touch()
+        self.m.filter_mark("book").touch()
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "in_vm_script") as inside, mock.patch.object(self.m, "adb_out") as adb:
+            self.m.cmd_profile("book", "restricted")
+            self.assertEqual(self.m.profile_file("book").stat().st_size, 2)   # what the filter reads
+            self.assertIn("ss -K", inside.call_args.args[1])                  # open connections are cut
+            adb.assert_not_called()
+            self.m.cmd_profile("book", "offline")
+            self.assertEqual(self.m.device_json(self.m.find_device("book"))["profile"], "offline")
+            inside.reset_mock()
+            for refused in (lambda: self.m.cmd_update_linux("book"), lambda: self.m.cmd_extension("book", "b" * 32)):
+                with self.assertRaisesRegex(self.m.Fail, "is Offline"):
+                    refused()
+            self.m.check_chromebooks()
+            inside.assert_not_called()
+
     def test_chromebook_refuses_what_only_android_has(self) -> None:
         self.chromebook()
-        for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--set-profile", "book", "--net-profile", "offline"], ["--rotate", "book"]):
+        for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--rotate", "book"]):
             with self.assertRaisesRegex(self.m.Fail, "is a Chromebook"):
                 self.m.dispatch(self.m.parser().parse_args(args))
         with self.assertRaisesRegex(self.m.Fail, "only change with a reset"):
@@ -302,6 +322,19 @@ class Backend(unittest.TestCase):
             with self.assertRaisesRegex(self.m.Fail, "shorter name"):
                 self.m.dispatch(a)
             parts.assert_not_called()
+
+    def test_forced_internal_dns_is_a_choice(self) -> None:
+        said = "resolver #1\n  nameserver[0] : 192.0.2.8\n  nameserver[1] : 2001:db8::1\nresolver #2\n  nameserver[0] : 192.0.2.9\n"
+        with mock.patch.object(self.m, "run", return_value=mock.Mock(stdout=said, returncode=0)), mock.patch.object(self.m, "dhcp_dns", return_value=["192.0.2.1"]):
+            self.assertEqual((self.m.settings()["dns"], self.m.device_dns()), ("mac", ["192.0.2.8"]))   # a new install follows the Mac
+            self.m.write_json(self.m.SETTINGS_FILE, {"tz": "UTC"})
+            self.assertEqual((self.m.settings()["dns"], self.m.device_dns()), ("network", ["192.0.2.1"]))   # an older one stays as it was
+            self.m.cmd_settings(None, None, "mac", False)
+            self.assertEqual(self.m.device_dns(), ["192.0.2.8"])
+            self.m.cmd_settings("UTC", None, None, False)
+            self.assertEqual(self.m.settings()["dns"], "mac")
+        c = self.m.vm_config({"name": "b", "vm": "cb1", "size": 20}, ["127.0.0.1"])
+        self.assertEqual((c["dns"], c["hostResolver"]), ([], {"enabled": True}))
 
     def test_unknown_profile_closes_the_network(self) -> None:
         self.assertEqual(self.m.profile_of({}), "home")

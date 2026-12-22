@@ -27,7 +27,7 @@ function deviceRow(i) {
   return el("li", { class: "local-device" },
     el("div", { class: "device-text" }, el("strong", {}, i.name), el("span", { class: `small ${stClass(i.state)}` }, STATE_TEXT[i.state] || i.state),
       el("span", { class: "small muted" }, `${book ? i.chromeos : i.android}, ${i.cores ?? 4} cores, ${gb(i.data_mb)} of ${i.size_gb} GB`)),
-    el("div", { class: "row wrap" }, book ? null : net,
+    el("div", { class: "row wrap" }, net,
       up ? [btn("Restart", act("restart"), "btn", { disabled: dis }), btn("Stop", act("stop"), "btn", { disabled: dis })] : btn("Start", act("start"), "btn", { disabled: dis }),
       btn("Edit…", () => editDialog(i), "btn", { disabled: dis }),
       i.state === "active" && !book ? [btn("Display…", () => displayDialog(i)),
