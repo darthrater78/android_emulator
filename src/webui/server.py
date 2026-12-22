@@ -287,7 +287,7 @@ def run_job(args: list[str]) -> None:
         job.update(running=False, code=code, ended=time.time())
         status_cache["t"] = 0
     # Not after --update-app: this is still the old version then. The new one checks when it starts (for_this_version).
-    if code == 0 and args and args[0] in ("--update-sdk", "--upgrade"):
+    if code == 0 and args and args[0] in ("--update-sdk", "--upgrade", "--update-linux", "--update-chromeos"):
         threading.Thread(target=run_update_check, daemon=True).start()
 
 
@@ -689,6 +689,11 @@ def act_update_sdk(r: Req) -> Action:
     return "job", args, "Update Android SDK"
 
 
+def act_update_book(r: Req, what: str) -> Action:
+    n = r.name()
+    return "job", [f"--update-{what}", n], f"Update {'Linux' if what == 'linux' else 'ChromeOS'} on {n}"
+
+
 ACTIONS = {
     "start": lambda r: act_service(r, "start"),
     "stop": lambda r: act_service(r, "stop"),
@@ -718,6 +723,8 @@ ACTIONS = {
     "uninstall": act_uninstall,
     "update-app": lambda r: ("job", ["--update-app"], "Update manager"),
     "update-sdk": act_update_sdk,
+    "update-linux": lambda r: act_update_book(r, "linux"),
+    "update-chromeos": lambda r: act_update_book(r, "chromeos"),
 }
 # What /local may do without a sign-in: settings and troubleshooting. Nothing here deletes data or shows a screen.
 # The last two exist only there: from elsewhere, a wrong address would cut you off.

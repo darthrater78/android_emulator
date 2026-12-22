@@ -117,7 +117,7 @@ LIMA_URL = f"https://github.com/lima-vm/lima/releases/download/v{LIMA_VER}/lima-
 LINUX_VER = "20261217-2695"
 LINUX_SHA256 = "8027754de5a5838fbc511e142a4f9727e9477e77e61c531e52e29d6276c34ea9"
 LINUX_URL = f"https://cloud.debian.org/images/cloud/trixie/{LINUX_VER}/debian-13-genericcloud-arm64-{LINUX_VER}.qcow2"
-CHROMEOS_BUILD = "1779628"
+CHROMEOS_BUILD, CHROMEOS_VERSION = "1779628", "162.0.8232.0"
 CHROMEOS_SHA256 = "a12295c82f3acff893e53074d3dc23577c555dd26002d180e6ec256dbb870d43"
 CHROMEOS_URL = f"https://commondatastorage.googleapis.com/chromium-browser-snapshots/Linux_ChromiumOS_Full/{CHROMEOS_BUILD}/chrome-chromeos.zip"
 LIMA, LINUX, CHROMEOS_ZIP = CHROMEOS / f"lima-{LIMA_VER}", CHROMEOS / f"debian-{LINUX_VER}.qcow2", CHROMEOS / f"chromeos-{CHROMEOS_BUILD}.zip"
@@ -993,25 +993,141 @@ def add_chromebook(a: argparse.Namespace) -> None:
         start(d)
 
 
-def setup_mark() -> str:
+def setup_mark(build: str) -> str:
     """Changes with anything that has to be installed in the VM again."""
-    return hashlib.sha256(CHROMEBOOK_SETUP.read_bytes() + CHROMEOS_BUILD.encode()).hexdigest()
+    return hashlib.sha256(CHROMEBOOK_SETUP.read_bytes() + build.encode()).hexdigest()
 
 
-def set_up_vm(d: dict[str, Any]) -> None:
-    """Installs ChromeOS in the VM unless this exact setup is already there."""
-    mark = setup_mark()
+def vm_info_file(d: dict[str, Any]) -> Path:
+    return VMS / d["vm"] / "aemu.json"
+
+
+def vm_info(d: dict[str, Any]) -> dict[str, Any]:
+    """What was last seen inside the VM: its ChromeOS ("build", "version") and how many Linux updates wait ("linux")."""
+    info = read_json(vm_info_file(d), {})
+    return info if isinstance(info, dict) else {}
+
+
+def note_vm_info(d: dict[str, Any], **seen: Any) -> None:
+    write_json(vm_info_file(d), {**vm_info(d), **seen})
+
+
+def set_up_vm(d: dict[str, Any], update: bool = False) -> None:
+    """Installs ChromeOS in the VM unless this exact setup is already there. A Chromebook keeps the ChromeOS it has, also
+    when this app knows a newer one, until someone asks for the update."""
+    have = in_vm(d, ["cat", "/opt/chromeos/.build"]).stdout.strip()
+    build = have if have.isdigit() and not update else CHROMEOS_BUILD
+    mark = setup_mark(build)
     if in_vm(d, ["cat", "/var/lib/aemu-setup"]).stdout.strip() == mark:
+        if vm_info(d).get("build") != build:   # the note was lost
+            note_vm_info(d, build=build, version=CHROMEOS_VERSION if build == CHROMEOS_BUILD else "")
         return
     say("[android-emu] Installing or updating what this Chromebook needs. The first time takes a few minutes.")
-    with open(CHROMEOS_ZIP, "rb") as f:
-        if in_vm(d, ["sudo", "dd", "of=/var/tmp/chromeos.zip", "bs=1M", "status=none"], timeout=600, stdin=f).returncode != 0:
-            raise Fail("Couldn't copy ChromeOS into the VM.")
+    if build != have:
+        with open(CHROMEOS_ZIP, "rb") as f:
+            if in_vm(d, ["sudo", "dd", "of=/var/tmp/chromeos.zip", "bs=1M", "status=none"], timeout=600, stdin=f).returncode != 0:
+                raise Fail("Couldn't copy ChromeOS into the VM.")
     with open(CHROMEBOOK_SETUP, "rb") as f:
-        p = in_vm(d, ["sudo", "bash", "-s", "--", CHROMEOS_BUILD, CHROMEOS_SHA256, "linux", mark], timeout=1800, stdin=f)
+        p = in_vm(d, ["sudo", "bash", "-s", "--", build, CHROMEOS_SHA256, "linux", mark], timeout=1800, stdin=f)
     say(p.stdout.strip())
     if p.returncode != 0:
         raise Fail(f"Setting up ChromeOS failed: {p.stderr.strip()[-800:]}")
+    if build == CHROMEOS_BUILD:
+        note_vm_info(d, build=build, version=CHROMEOS_VERSION)
+
+
+# Debian installs its security updates by itself, once a day. These two are for the rest. Another apt may be at work.
+LINUX_LISTS = """for try in $(seq 60); do
+  apt-get update -q >/dev/null 2>/var/tmp/apt.err && break
+  if [ "$try" = 60 ] || ! grep -q 'get lock' /var/tmp/apt.err; then cat /var/tmp/apt.err >&2; exit 1; fi
+  sleep 5
+done
+"""
+LINUX_UPGRADE = LINUX_LISTS + """export DEBIAN_FRONTEND=noninteractive
+apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confold full-upgrade -yq
+apt-get -o DPkg::Lock::Timeout=600 autoremove -yq
+"""
+
+
+def in_vm_script(d: dict[str, Any], script: str, timeout: int) -> str:
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as f:
+        f.write("set -euo pipefail\n" + script)
+        f.seek(0)
+        p = in_vm(d, ["sudo", "bash", "-s"], timeout=timeout, stdin=f)
+    if p.returncode != 0:
+        raise Fail(f"Linux on {d['name']} couldn't be updated or checked: {p.stderr.strip()[-600:]}")
+    return p.stdout
+
+
+def count_linux_updates(d: dict[str, Any], ask_debian: bool) -> int:
+    out = in_vm_script(d, (LINUX_LISTS if ask_debian else "") + "apt-get -s full-upgrade", 400)
+    n = len(re.findall(r"^Inst ", out, re.M))
+    note_vm_info(d, linux=n)
+    return n
+
+
+def newer_chromeos(d: dict[str, Any]) -> bool:
+    """Whether this app knows a newer ChromeOS than the Chromebook has. An older app must not offer the way back."""
+    build = str(vm_info(d).get("build") or "")
+    return build.isdigit() and int(build) < int(CHROMEOS_BUILD)
+
+
+def running_chromebook(name: str) -> dict[str, Any]:
+    d = find_device(name)
+    if not is_chromebook(d):
+        raise Fail(f"{name} isn't a Chromebook.")
+    if device_state(d) != "active":
+        raise Fail(f"Start {name} first: it is updated from the inside.")
+    return d
+
+
+def cmd_update_linux(name: str) -> None:
+    with Lock():
+        d = running_chromebook(name)
+        n = count_linux_updates(d, True)
+        if not n:
+            say(f"Linux on {name} is up to date.")
+            return
+        say(f"Installing {n} Linux update{'s' if n > 1 else ''} on {name}...")
+        in_vm_script(d, LINUX_UPGRADE, 3000)
+        left = count_linux_updates(d, False)
+        say(f"Restarting {name} to use {'them' if n > 1 else 'it'}.")
+        stop(d)
+        start(d)
+    say(f"Linux on {name} is up to date." if not left else f"{left} Linux updates still wait on {name}: Debian holds them back for now.")
+
+
+def cmd_update_chromeos(name: str) -> None:
+    with Lock():
+        d = running_chromebook(name)
+        if not newer_chromeos(d):
+            say(f"{name} has the newest ChromeOS this app was tested with, or a newer one.")
+            return
+        install_chromebook_parts()
+        say(f"Updating {name} to ChromeOS {CHROMEOS_VERSION}. Its windows close; its files, settings and extensions stay.")
+        set_up_vm(d, update=True)
+        say("Opening it. The first time takes up to a minute longer...")
+        wait_for(lambda: chromeos_is_up(d), threading.Event(), 300, "ChromeOS")
+    say(f"{name} has ChromeOS {CHROMEOS_VERSION}.")
+
+
+def chromebook_updates(d: dict[str, Any]) -> dict[str, Any]:
+    info = vm_info(d)
+    has = f"ChromeOS {info['version']}" if info.get("version") else "ChromeOS"
+    return {"chromeos": has, "chromeos_new": CHROMEOS_VERSION if newer_chromeos(d) else None,
+            "linux_updates": info["linux"] if isinstance(info.get("linux"), int) else None}
+
+
+def check_chromebooks() -> list[dict[str, Any]]:
+    """For the update check: asks Debian for every running Chromebook. A stopped one keeps what was last seen."""
+    out = []
+    for d in devices():
+        if is_chromebook(d):
+            if device_state(d) == "active":
+                with contextlib.suppress(Fail, OSError, subprocess.SubprocessError):
+                    count_linux_updates(d, True)
+            out.append({"device": d["name"], **chromebook_updates(d)})
+    return out
 
 
 EXTENSION_DIR = "/usr/share/chromium/extensions"   # ChromeOS installs what is listed here by itself, when it opens
@@ -1120,6 +1236,8 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
         if not asked.is_set():
             write_json(RUN / f"{d['name']}.json", {**info, "ready": True})
             say("[android-emu] ChromeOS is running")
+            with contextlib.suppress(Fail, subprocess.SubprocessError):   # only a number for the page
+                count_linux_updates(d, False)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         if not asked.is_set():
             say(f"[android-emu] {e}")
@@ -1946,7 +2064,7 @@ def device_json(d: dict[str, Any]) -> dict[str, Any]:
         # No memory figure: macOS runs the VM in a process of its own that doesn't say whose it is.
         return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"], "state": device_state(d), "booted": True,
                 "data_mb": dir_mb(VMS / d["vm"]), "mem_mb": None, "since": run_info.get("since", ""), "profile": "home", "snapshots": [],
-                "cores": d.get("cores", DEFAULT_CORES), "memory_gb": d.get("memory", CHROMEBOOK_RAM), "chromeos": f"ChromeOS build {CHROMEOS_BUILD}", "autostart": bool(d.get("autostart"))}
+                "cores": d.get("cores", DEFAULT_CORES), "memory_gb": d.get("memory", CHROMEBOOK_RAM), **chromebook_updates(d), "autostart": bool(d.get("autostart"))}
     return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"],
             "state": device_state(d), "booted": (avd_dir(d["name"]) / "userdata-qemu.img").exists(),
             "data_mb": dir_mb(avd_home(d["name"])), "mem_mb": mem_mb(d["name"]), "since": run_info.get("since", ""),
@@ -2341,8 +2459,9 @@ def newer_android() -> list[dict[str, str]]:
 def cmd_check_updates(as_json: bool) -> None:
     u = updates_module()
     app, sdk = u.check_app(VERSION, REPO_URL), check_sdk()
-    report = {"checked_at": int(time.time()), "app": app, "sdk": sdk, "newer_android": newer_android(),
-              "available_count": int(app["available"]) + int(sdk["available"])}
+    books = check_chromebooks()
+    report = {"checked_at": int(time.time()), "app": app, "sdk": sdk, "newer_android": newer_android(), "chromebooks": books,
+              "available_count": int(app["available"]) + int(sdk["available"]) + sum(bool(x["chromeos_new"] or x["linux_updates"]) for x in books)}
     if as_json:
         print(json.dumps(report))
         return
@@ -2351,6 +2470,9 @@ def cmd_check_updates(as_json: bool) -> None:
         say(f"Android:  {x['id']} {x['version']}" + (f" -> {x['available']}" if x["available"] else ""))
     for x in report["newer_android"]:
         say(f"{x['device']}: {x['has']}, {x['newest']} is out (--upgrade {x['device']})")
+    for x in books:
+        say(f"{x['device']}: {x['chromeos']}" + (f" -> {x['chromeos_new']} (--update-chromeos {x['device']})" if x["chromeos_new"] else "")
+            + (f", {x['linux_updates']} Linux updates (--update-linux {x['device']})" if x["linux_updates"] else ""))
     if sdk["error"]:
         say(f"Android:  {sdk['error']}")
 
@@ -2436,6 +2558,7 @@ def parser() -> argparse.ArgumentParser:
     add("--logs"), add("--lines", default="200"), add("--diagnostics", action="store_true")
     add("--tz"), add("--restart-devices", action="store_true")
     add("--check-updates", action="store_true"), add("--update-app", action="store_true"), add("--update-sdk", action="store_true")
+    add("--update-linux", metavar="NAME", help="a Chromebook's Linux packages"), add("--update-chromeos", metavar="NAME", help="a Chromebook's ChromeOS")
     add("--windows", choices=WINDOWS, help="how device windows start on this Mac")
     add("--set-address", action="store_true", help="move the manager to --web-ui-ip and/or --web-ui-port")
     add("--restart-manager", action="store_true"), add("--restart-manager-soon", action="store_true", help=argparse.SUPPRESS), add("--delay", action="store_true", help=argparse.SUPPRESS)
@@ -2493,6 +2616,8 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.uninstall, lambda: (need_yes(a, "Uninstall"), cmd_uninstall())),
         (a.check_updates, lambda: cmd_check_updates(a.json)),
         (a.update_app, cmd_update_app),
+        (a.update_linux, lambda: cmd_update_linux(a.update_linux)),
+        (a.update_chromeos, lambda: cmd_update_chromeos(a.update_chromeos)),
         (a.update_sdk, lambda: cmd_update_sdk(a.restart_devices)),
         (a.set_profile, lambda: cmd_profile(a.set_profile, a.net_profile)),
         (a.upgrade, lambda: cmd_upgrade(a.upgrade, a.android)),

@@ -14,7 +14,7 @@ let viewerFailed = null;          // name of a device whose viewer that failed; 
 // changed, so the screen and the log panel don't reset on every poll.
 function viewKey(inst) {
   if (!inst) return "none";
-  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb"];
+  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb", "chromeos", "chromeos_new", "linux_updates"];
   return JSON.stringify([f.map((k) => inst[k]), panelOpen, panelTab, busy()]);
 }
 
@@ -150,7 +150,11 @@ function controlsTab(inst, running, dis) {
 function manageTab(inst, dis) {
   const snaps = inst.snapshots || [];
   if (isChromebook(inst)) {
+    const n = inst.linux_updates, off = dis || inst.state !== "active", first = inst.state === "active" ? null : "Start the Chromebook to update it";
     return [
+      group("Updates",
+        openRow("Linux updates", n ? `${n} waiting` : n === 0 ? "None" : null, () => bookUpdateDialog(inst, "linux"), { disabled: off, hint: first || "Security updates install by themselves" }),
+        openRow("ChromeOS", inst.chromeos_new ? "Update" : null, () => bookUpdateDialog(inst, "chromeos"), { disabled: off, hint: inst.chromeos_new ? `${inst.chromeos.replace("ChromeOS ", "")}, a newer tested one is out` : inst.chromeos })),
       group("Chrome", openRow("Extensions", null, () => bookExtensionDialog(inst), { disabled: dis, hint: "Add one by its ID and update URL" })),
       group("Hardware", openRow("Memory and cores", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores` })),
       group("Starting",
@@ -442,6 +446,22 @@ async function addDialog(type) {
 }
 
 const STORE_UPDATES = "https://clients2.google.com/service/update2/crx";
+
+function bookUpdateDialog(inst, what) {
+  const go = () => doAction({ action: `update-${what}`, name: inst.name });
+  if (what === "linux") {
+    dialog(`Linux updates on ${inst.name}`, [
+      el("p", {}, inst.linux_updates ? `${inst.linux_updates} update${inst.linux_updates === 1 ? " is" : "s are"} waiting.` : "None are waiting as far as it knows. This asks Debian again."),
+      el("p", { class: "hint" }, "Debian Linux runs underneath ChromeOS. Its security updates install by themselves once a day; this installs all others too. If there are any, the Chromebook restarts, so save your work in it first."),
+    ], inst.linux_updates ? "Update and restart" : "Check and update", go);
+    return;
+  }
+  dialog(`ChromeOS on ${inst.name}`, inst.chromeos_new ? [
+    el("p", {}, `${inst.name} has ${inst.chromeos}. ChromeOS ${inst.chromeos_new} was tested with this app.`),
+    el("p", { class: "hint" }, "Its files, settings and extensions stay. Its windows close, and opening it takes about a minute longer the first time."),
+  ] : [el("p", {}, `${inst.name} has ${inst.chromeos}, the newest one tested with this app. Newer ones come with updates of this app.`)],
+  inst.chromeos_new ? "Update ChromeOS" : null, go);
+}
 
 // The user's own list of extensions, the same for every device, each installed with one click.
 async function savedExtensions(inst, box, have) {

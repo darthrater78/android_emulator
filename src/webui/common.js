@@ -382,6 +382,15 @@ function updateSdkCard(sdk, newer) {
     sdk.available ? el("label", { class: "check" }, restart, "Restart running devices after update") : null);
 }
 
+function updateBooksCard(books) {
+  return el("div", { class: "update-card" }, el("div", { class: "update-head" }, el("strong", {}, "Chromebooks")),
+    el("ul", { class: "list" }, books.map((x) => {
+      const waiting = [x.chromeos_new ? `ChromeOS ${x.chromeos_new} is out` : "", x.linux_updates ? `${x.linux_updates} Linux update${x.linux_updates === 1 ? "" : "s"} waiting` : ""].filter(Boolean);
+      return el("li", { class: "small" }, `${x.device} has ${x.chromeos}. `, waiting.length ? el("span", { class: "st-busy" }, `${waiting.join(", ")}. `) : "Up to date.",
+        waiting.length ? "Update it from its details, under Manage." : "");
+    })));
+}
+
 async function updatesDialog(res) {
   let state = res;
   if (!state) {
@@ -403,7 +412,7 @@ async function updatesDialog(res) {
   });
   checkBtn.disabled = Boolean(state.checking);
   const cards = d
-    ? [updateAppCard(d.app || {}), updateSdkCard(d.sdk || {}, d.newer_android || [])]
+    ? [updateAppCard(d.app || {}), updateSdkCard(d.sdk || {}, d.newer_android || []), (d.chromebooks || []).length ? updateBooksCard(d.chromebooks) : null]
     : [el("p", { class: "hint" }, state.error || "No update check has finished yet. Select Check now to check GitHub and Google.")];
   dialog("Updates", [
     el("div", { class: "update-head" }, el("span", { class: "small muted" }, fmtChecked(d?.checked_at)), checkBtn),

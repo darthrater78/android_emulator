@@ -218,6 +218,52 @@ class Backend(unittest.TestCase):
         with self.assertRaises(self.m.Fail):
             go("--forget-extension", ext)
 
+    def test_chromebook_keeps_its_chromeos_until_asked(self) -> None:
+        d, sent = self.chromebook(), []
+        self.m.APP.mkdir(parents=True, exist_ok=True)
+        self.m.CHROMEOS.mkdir(parents=True, exist_ok=True)
+        self.m.CHROMEBOOK_SETUP.write_text("setup", encoding="utf-8")
+        self.m.CHROMEOS_ZIP.touch()
+        inside = {"/opt/chromeos/.build": "", "/var/lib/aemu-setup": ""}
+
+        def in_vm(d: Any, cmd: list[str], **kw: Any) -> Any:
+            if cmd[0] == "cat":
+                return mock.Mock(stdout=inside[cmd[1]] + "\n")
+            sent.append(cmd[1])
+            if cmd[1] == "bash":
+                inside.update({"/opt/chromeos/.build": cmd[4], "/var/lib/aemu-setup": cmd[7]})
+            return mock.Mock(stdout="", stderr="", returncode=0)
+        with mock.patch.object(self.m, "in_vm", in_vm):
+            self.m.set_up_vm(d)
+            self.assertEqual((sent, self.m.vm_info(d)["build"]), (["dd", "bash"], self.m.CHROMEOS_BUILD))
+            self.assertIsNone(self.m.chromebook_updates(d)["chromeos_new"])
+            self.m.set_up_vm(d)
+            self.assertEqual(len(sent), 2)       # nothing to do
+            old, self.m.CHROMEOS_BUILD, self.m.CHROMEOS_VERSION = self.m.CHROMEOS_BUILD, "1999999", "170.0.1.0"
+            self.m.set_up_vm(d)
+            self.assertEqual(len(sent), 2)       # this app knows a newer one: offered, not installed
+            self.assertEqual(self.m.chromebook_updates(d)["chromeos_new"], "170.0.1.0")
+            self.m.CHROMEBOOK_SETUP.write_text("setup 2", encoding="utf-8")
+            self.m.set_up_vm(d)                  # a new setup script runs, with the ChromeOS that is there
+            self.assertEqual((sent[2:], inside["/opt/chromeos/.build"]), (["bash"], old))
+            self.m.set_up_vm(d, update=True)
+            self.assertEqual((sent[3:], inside["/opt/chromeos/.build"]), (["dd", "bash"], "1999999"))
+            self.assertIsNone(self.m.chromebook_updates(d)["chromeos_new"])
+            self.m.CHROMEOS_BUILD = old          # an older app: never offers the way back
+            self.assertIsNone(self.m.chromebook_updates(d)["chromeos_new"])
+
+    def test_chromebook_linux_updates(self) -> None:
+        d, scripts = self.chromebook(), []
+        with self.assertRaisesRegex(self.m.Fail, "Start book first"):
+            self.m.cmd_update_linux("book")
+        waiting = iter(["Inst a\nInst b\nConf a\n", "done", "", "Inst c\n"])
+        with mock.patch.object(self.m, "in_vm_script", lambda d, script, timeout: scripts.append(script) or next(waiting)), \
+                mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "stop") as stop, mock.patch.object(self.m, "start") as start:
+            self.m.cmd_update_linux("book")
+            self.assertEqual((len(scripts), stop.call_count, start.call_count), (3, 1, 1))
+            self.assertEqual(self.m.device_json(d)["linux_updates"], 0)
+            self.assertEqual(self.m.check_chromebooks()[0]["linux_updates"], 1)
+
     def test_chromebook_refuses_what_only_android_has(self) -> None:
         self.chromebook()
         for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--set-profile", "book", "--net-profile", "offline"], ["--rotate", "book"]):
