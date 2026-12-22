@@ -2,6 +2,15 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [2026.12.21-2] - 2026-12-21
+
+### Fixed
+- **Locking a Chrome extension from outside the Chrome Web Store:** an update URL with an `=` in it reached Chrome cut off there, so the extension never installed. If you locked one like that before, lock it again.
+- **A desktop whose Chrome can't run extensions** now says so, and how to get the old Chrome back. The Play Store can replace the desktop's Chrome with a version made for phones, and installing an extension then just timed out.
+
+### Added
+- A guide in the README: [Pushing a Chrome extension](README.md#pushing-a-chrome-extension).
+
 ## [2026.12.21] - 2026-12-21
 
 The first public release. It is **for Macs with Apple silicon only, because of the ARM requirement:** many Android apps, VPN and company apps among them, are made for ARM processors, and Apple silicon runs Google's ARM Android images directly. (An earlier version for Debian servers, 2026.12.15, was never released and is abandoned.)

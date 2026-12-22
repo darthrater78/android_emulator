@@ -1,6 +1,6 @@
 # Android emulators on a Mac, with a web manager
 
-[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.21) · [All releases](https://github.com/darthrater78/android_emulator/releases)
+[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.21-2) · [All releases](https://github.com/darthrater78/android_emulator/releases)
 
 One installer turns a Mac with Apple silicon into a host for virtual Android phones, tablets and desktops **with the Google Play Store**, which you use from any browser on your network (HTTPS, password and 2FA). You can:
 
@@ -81,7 +81,7 @@ Pick a device on the left; its screen is in the middle. **Controls**, on the rig
 - **Desktop device:** `--device desktop` (or **Add**, Desktop) is the closest thing to a Chromebook that runs here: Google's desktop Android (a preview, from API 37.1 on), with a shelf, resizable windows, the Play Store, and a Chrome that installs extensions from the Chrome Web Store. **Extensions** under Controls installs one from its Web Store link or ID: the manager presses Chrome's own buttons and accepts the permissions, which the job output lists. It can be removed in Chrome as usual, unless you lock it (below). It isn't ChromeOS, and it comes from Google's beta channel, so expect rough edges: it is a developer (`userdebug`) build, which some company apps refuse, and the page can't copy text out of it. Its image is downloaded (2 GB) when the first one is added.
 
   ![A desktop device, with its Manage tab open](docs/images/desktop.webp)
-- **Locked Chrome extensions:** with **Lock it**, a desktop's Chrome installs the extension by itself and nobody can remove it there, as on a company computer, but without Chrome Enterprise. Give its Web Store link or ID, or `ID;update URL` for one hosted elsewhere (`https` only; so far only tried with the Web Store's own URL). The first lock installs Google's Test DPC app inside that device and makes it the manager of its user, because Chrome takes the policy (`ExtensionInstallForcelist`) only from such an app; Chrome then says it is managed by your organization. Android allows that only **before an account is signed in** there. **Unlock** in the same place removes the extension again.
+- **Locked Chrome extensions:** a desktop's Chrome can install an extension by itself so that nobody can remove it there, also one that isn't in the Chrome Web Store. See [Pushing a Chrome extension](#pushing-a-chrome-extension).
 - **Keyboard and mouse in the page:** click the screen to type. Shortcuts with Ctrl, Alt and Shift go to Android (Cmd+C on a Mac counts as Ctrl+C); Shift+Tab leaves the screen. A desktop gets a real mouse with hover and right-click; on phones and tablets the mouse is a finger. **Full screen** also passes shortcuts the browser normally keeps, in Chrome and Edge.
 - **Copy and paste:** on phones and tablets, text copied in Android goes to your computer's clipboard while the screen has focus, and pasting works with any characters. On a desktop, a paste is typed instead, so accents and symbols can be lost, and copying out doesn't work: Google's image uses a second Android user whose clipboard scrcpy can't reach.
 - **Rotate** under Controls turns a phone or tablet a quarter, or back. The frame turns with it.
@@ -96,6 +96,39 @@ Pick a device on the left; its screen is in the middle. **Controls**, on the rig
   adb devices        # in a second terminal
   ```
 - **Sleep:** while the page is open to the LAN, the manager keeps the Mac awake on AC power (`caffeinate -s`). On battery or with the lid closed it still sleeps, and the devices with it.
+
+### Pushing a Chrome extension
+
+For an extension that has to be there and stay there, as on a company computer, but without Chrome Enterprise. This is also the only way to install one that isn't in the Chrome Web Store.
+
+You need a desktop device **with no account signed in**, because Android allows the first lock only then, and the extension's 32-letter **ID**. For an extension hosted outside the Web Store you also need its **update URL** (`https` only); whoever provides the extension gives you both, and has to offer it for Chrome on Android.
+
+**The desktop has to keep its own Chrome.** The Play Store can replace it with a version made for phones, which can't run extensions, even before anyone signs in. The manager checks this and tells you. The desktop's own Chrome is older and misses recent security fixes: use it for testing, not for everyday browsing.
+
+1. Start the desktop and select it on the page.
+2. Open **Controls**, then **Extensions**.
+3. Paste the ID, or the Web Store link.
+4. Tick **Lock it**. The **Update URL** field appears. Leave it as it is for the Web Store; for an extension hosted elsewhere, put its own update URL there.
+5. Press **Install** and leave the desktop alone for up to a minute. The job output says whether Chrome installed it.
+6. Now you can sign in to an account on the desktop. Then open Chrome's page in the Play Store there, open its **⋮** menu and turn off **Enable auto update**, so Chrome isn't replaced later.
+
+The ID and the update URL can also go in the first field together, as in Chrome's own policy: `ID;https://updates.example.com/service/update`.
+
+The same from Terminal (leave out `--update-url` for the Web Store, and keep the quotes, since these addresses often contain `&`):
+
+```bash
+"$HOME/Library/Application Support/android-emu/bin/aemu" --lock-extension desktop-1 --extension-id ID --update-url 'https://updates.example.com/service/update'
+```
+
+**To remove it,** press **Unlock** next to it in the same window; Chrome then uninstalls it.
+
+**What happens on the device:** the first lock installs Google's Test DPC app inside that desktop and makes it the manager of its user, because Chrome takes the policy (`ExtensionInstallForcelist`) only from such an app. Chrome then says it is managed by your organization. The app stays after an unlock; a factory reset of the device removes it.
+
+**If it doesn't work:**
+
+- **The job says Chrome was replaced:** on the desktop, open **Settings > Apps > Chrome**, then the **⋮** menu > **Uninstall updates**. This clears Chrome's data. Then lock the extension again.
+- **It never installs:** check the ID and the update URL. `chrome://policy` in the desktop's Chrome shows what Chrome was told, but its **OK** only means the policy was understood, not that the extension installed. Some providers have no version for Android; ask them.
+- **It installs but crashes or does nothing:** Chrome on Android lacks some features that extensions can use on a computer or a Chromebook. Only the extension's provider or Google can change that.
 
 ## Building
 
