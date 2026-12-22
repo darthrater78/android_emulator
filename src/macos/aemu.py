@@ -1003,7 +1003,7 @@ def parts_lock(wait: bool) -> Iterator[None]:
         except BlockingIOError:
             if not wait:
                 raise Fail("A download for a Chromebook is still running. Try again when it's done.") from None
-            say("Waiting for another Chromebook's download to finish...")
+            say("Waiting for another download or Clean up to finish...")
             fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
@@ -1420,14 +1420,14 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
     """Beside the VM: waits for Linux, sets ChromeOS up if needed, and reports the device as running once its screen is there."""
     try:
         # Not at its first answer: on a new VM, Lima still installs what it needs then, and opens its connection again after.
-        wait_for(lambda: vm_answers(d, ("test", "-e", "/run/lima-boot-done")) or vm_crashed(d), asked, 600, "Linux")
+        wait_for(lambda: vm_crashed(d) or vm_answers(d, ("test", "-e", "/run/lima-boot-done")), asked, 600, "Linux")
         if vm_crashed(d):
             raise Fail(VM_CRASHED)
         if not asked.is_set():
             set_up_vm(d)
             say("[android-emu] opening ChromeOS")
             apply_extensions(d)
-            wait_for(lambda: chromeos_is_up(d) or vm_crashed(d), asked, 300, "ChromeOS")
+            wait_for(lambda: vm_crashed(d) or chromeos_is_up(d), asked, 300, "ChromeOS")
             if vm_crashed(d):
                 raise Fail(VM_CRASHED)
         if not asked.is_set():
@@ -1546,7 +1546,8 @@ def start(d: dict[str, Any]) -> None:
     device_agent(d)
     if not agent_state(device_label(d["name"]))["pid"]:
         agent_unload(device_label(d["name"]))   # launchd keeps a stopped device's old rules until it is loaded again
-        filter_mark(d["name"]).unlink(missing_ok=True)   # left by a power loss, it would say that the filter is in already
+        for left in (filter_mark(d["name"]), RUN / f"{d['name']}.json"):   # by a power loss: they'd say it is up already, with the filter in
+            left.unlink(missing_ok=True)
     agent_load(device_plist(d["name"]), device_label(d["name"]))
     say(f"Started {d['name']}.")
 
@@ -1704,6 +1705,12 @@ def cmd_remove(name: str, purge: bool) -> None:
             say(f"Removed {name}. Its data stays until Clean up.")
 
 
+# Airplane mode on and off again, which drops every connection. Each half can fail on its own.
+STILL_IN_AIRPLANE_MODE = 3
+CUT_ANDROID = ("cmd connectivity airplane-mode enable; r=$?; sleep 1; "
+               f"cmd connectivity airplane-mode disable || exit {STILL_IN_AIRPLANE_MODE}; [ $r = 0 ]")
+
+
 def cmd_profile(name: str, profile: str | None) -> None:
     """Live switch: the filter checks the profile for every connection Android opens."""
     if profile is None:
@@ -1727,20 +1734,18 @@ def cmd_profile(name: str, profile: str | None) -> None:
             set_profile_file(d)
             # Drops what is already connected, as when changing networks: open connections aren't checked again.
             not_cut = f"{name} now uses {profile}, but what it had already connected to couldn't be cut off. Restart it to be sure."
-            if is_chromebook(d):
-                if state == "active" or vm_answers(d):
+            try:
+                if is_chromebook(d):
                     cut_connections(d)
-                elif profile != "home":
-                    raise Fail(not_cut)
-                say(f"Network profile of {name}: {profile}.")
-                return
-            if state == "active":
-                try:
-                    cut = adb(["-s", serial_of(d), "shell", "cmd connectivity airplane-mode enable && sleep 1; cmd connectivity airplane-mode disable"], timeout=20).returncode == 0
-                except subprocess.TimeoutExpired:
-                    cut = False
-                if not cut and profile != "home":
-                    raise Fail(not_cut)
+                    code = 0
+                else:
+                    code = adb(["-s", serial_of(d), "shell", CUT_ANDROID], timeout=20).returncode
+            except (Fail, subprocess.TimeoutExpired):
+                code = 1
+            if code == STILL_IN_AIRPLANE_MODE:
+                raise Fail(f"{name} now uses {profile}, but Android may still be in airplane mode. Turn it off there, in Quick settings.")
+            if code and profile != "home":
+                raise Fail(not_cut)
     say(f"Network profile of {name}: {profile}.")
 
 

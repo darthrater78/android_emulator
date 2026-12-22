@@ -1,6 +1,6 @@
 # Android emulators and Chromebooks on a Mac, with a web manager
 
-[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22-2) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
+[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22-3) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
 
 Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets and desktops** with the Google Play Store, and for **ChromeOS**, as virtual Chromebooks. You use them from any browser on your network.
 

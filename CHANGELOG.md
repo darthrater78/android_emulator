@@ -2,17 +2,20 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
-## [Unreleased]
+## [2026.12.22-3] - 2026-12-22
+
+**If you use Chromebooks, install this version.** It fixes two problems of 2026.12.22-2 and older: a new Chromebook could run short of memory at its first start, and crash reports could fill its disk.
 
 ### Fixed
 - ChromeOS crashes less often while it starts. Its crash reports, about 300 MB each, no longer pile up on the Chromebook's disk.
 - The first start of a new Chromebook could still fail when its Linux wasn't quite ready. It now waits for it.
 - The first start of a Chromebook briefly wanted more than 7 GB of memory, to keep a translation of ChromeOS for later. With less, Linux broke that off, and it was of no use. ChromeOS is now translated as it runs, and starts as fast.
-- If macOS's virtualization crashes while a Chromebook starts, the page says so at once, not after 10 minutes.
+- If macOS's virtualization crashes while a Chromebook starts, the page says so, instead of waiting 10 minutes for nothing.
 - If the Mac loses power while it restores a snapshot, the device goes back to how it was, or has all of the snapshot, the next time it is used.
 - A Chromebook that is Offline can start after an update of this app, without downloading anything again.
 - A stricter network profile now also counts for a Chromebook that is still starting. On any device, you are told if the connections it already had couldn't be cut off.
 - An update of this app that fails while it installs its own parts leaves the version you have working, and no longer runs at the same time as another change.
+- With a full disk and a snapshot restore that broke off, you can still stop devices, open the manager and use Clean up.
 - An update of this app no longer tries to download a phone's Android on a Mac that only has Chromebooks.
 - Links to this Mac's own page use `127.0.0.1` instead of `localhost`, which another program on the Mac could answer.
 

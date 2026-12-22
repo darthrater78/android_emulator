@@ -182,8 +182,10 @@ class Backend(unittest.TestCase):
             self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
         self.assertIn("virtualization crashed", said.call_args.args[0])
         crash = '"vm state change: `VirtualMachineStateError`"'
-        for when in ("chromeos_is_up", "set_up_vm"):   # later on: said at once too, and as the reason for whatever failed
+        for when in ("chromeos_is_up", "set_up_vm"):   # later on: said at the next look, and as the reason for whatever failed
             asked.clear()
+            failed.clear()
+            (self.m.RUN / "book.json").unlink(missing_ok=True)
             self.m.vm_log(d).unlink()
 
             def crashes(*a: Any) -> bool:
@@ -192,9 +194,11 @@ class Backend(unittest.TestCase):
                     raise self.m.Fail("Couldn't copy ChromeOS")
                 return False
             with mock.patch.object(self.m, "vm_answers", return_value=True), mock.patch.object(self.m, "set_up_vm"), mock.patch.object(self.m, "apply_extensions"), \
-                    mock.patch.object(self.m, "say") as said, mock.patch.object(asked, "wait", side_effect=AssertionError("it waited")), mock.patch.object(self.m, when, crashes):
+                    mock.patch.object(self.m, "say") as said, mock.patch.object(asked, "wait", side_effect=[False, AssertionError("it waited on")]), mock.patch.object(self.m, when, crashes), \
+                    mock.patch.object(self.m, "count_linux_updates"):
                 self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
             self.assertIn("virtualization crashed", said.call_args.args[0])
+            self.assertEqual((failed.is_set(), (self.m.RUN / "book.json").exists()), (True, False))   # never shown as running
 
     def test_chromebook_extensions(self) -> None:
         ext, url = "ddkjiahejlhfcafbddmgiahcphecmpfh", "https://a.example/u.xml?a=b%20c&d=e"
@@ -305,10 +309,11 @@ class Backend(unittest.TestCase):
         self.m.RUN.mkdir(parents=True, exist_ok=True)
         for pid in (1, None):   # running already, or not: then the mark is one that a power loss left
             self.m.filter_mark("book").touch()
+            self.m.write_json(self.m.RUN / "book.json", {"pid": 1, "ready": True})
             with mock.patch.object(self.m, "install_part"), mock.patch.object(self.m, "device_agent"), mock.patch.object(self.m, "agent_load"), \
                     mock.patch.object(self.m, "agent_unload"), mock.patch.object(self.m, "agent_state", return_value={"pid": pid}):
                 self.m.start(d)
-            self.assertEqual(self.m.filter_mark("book").exists(), bool(pid))
+            self.assertEqual([p.exists() for p in (self.m.filter_mark("book"), self.m.RUN / "book.json")], [bool(pid)] * 2)
 
     def test_a_stricter_profile_says_when_android_keeps_its_connections(self) -> None:
         self.m.save_devices([{"name": "tab", "type": "tablet", "slot": 1, "size": 8}])
@@ -316,6 +321,11 @@ class Backend(unittest.TestCase):
         self.m.NETFILTER.touch()
         self.m.RUN.mkdir(parents=True, exist_ok=True)
         self.m.filter_mark("tab").touch()
+        with mock.patch.object(self.m, "device_state", return_value="active"), \
+                mock.patch.object(self.m, "adb", return_value=mock.Mock(returncode=self.m.STILL_IN_AIRPLANE_MODE)):
+            for profile in ("offline", "home"):
+                with self.assertRaisesRegex(self.m.Fail, "still be in airplane mode"):
+                    self.m.cmd_profile("tab", profile)
         for answer in (mock.Mock(returncode=1), subprocess.TimeoutExpired("adb", 20), mock.Mock(returncode=0)):
             with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb", side_effect=[answer, answer]):
                 self.m.cmd_profile("tab", "home")
@@ -323,18 +333,28 @@ class Backend(unittest.TestCase):
                     self.m.cmd_profile("tab", "offline")
             self.assertEqual(self.m.profile_file("tab").stat().st_size, self.m.NET_PROFILES.index("offline"))
 
+    def test_each_half_of_androids_airplane_mode_can_fail(self) -> None:
+        tried = Path(self.m.STATE).parent / "tried"
+        tried.parent.mkdir(parents=True, exist_ok=True)
+        for fails, code in (("none", 0), ("enable", 1), ("disable", self.m.STILL_IN_AIRPLANE_MODE)):
+            tried.unlink(missing_ok=True)
+            fake = f'sleep() {{ :; }}; cmd() {{ echo "$3" >> "{tried}"; [ "$3" != {fails} ]; }}; '
+            self.assertEqual(subprocess.run(["/bin/sh", "-c", fake + self.m.CUT_ANDROID], timeout=10).returncode, code, fails)
+            self.assertEqual(tried.read_text().split(), ["enable", "disable"])   # never left on because the first one failed
+
     def test_a_profile_counts_while_a_chromebook_still_starts(self) -> None:
         self.chromebook()
         self.m.NETFILTER.parent.mkdir(parents=True, exist_ok=True)
         self.m.NETFILTER.touch()
         self.m.RUN.mkdir(parents=True, exist_ok=True)
         self.m.filter_mark("book").touch()
-        for answers in (False, True):
-            with mock.patch.object(self.m, "device_state", return_value="activating"), mock.patch.object(self.m, "vm_answers", return_value=answers), \
-                    mock.patch.object(self.m, "cut_connections") as cut:
-                with contextlib.nullcontext() if answers else self.assertRaisesRegex(self.m.Fail, "couldn't be cut off"):
-                    self.m.cmd_profile("book", "offline")
-            self.assertEqual((self.m.profile_file("book").stat().st_size, cut.called), (self.m.NET_PROFILES.index("offline"), answers))
+        for state in ("activating", "active"):
+            for failure in (self.m.Fail("no"), subprocess.TimeoutExpired("limactl", 30), None):
+                with mock.patch.object(self.m, "device_state", return_value=state), mock.patch.object(self.m, "in_vm_script", side_effect=failure) as cut:
+                    self.m.cmd_profile("book", "home")
+                    with self.assertRaisesRegex(self.m.Fail, "couldn't be cut off") if failure else contextlib.nullcontext():
+                        self.m.cmd_profile("book", "offline")
+                self.assertEqual((self.m.profile_file("book").stat().st_size, cut.call_count), (self.m.NET_PROFILES.index("offline"), 2))
         self.m.filter_mark("book").unlink()
         with mock.patch.object(self.m, "device_state", return_value="activating"), self.assertRaisesRegex(self.m.Fail, "only just starting"):
             self.m.cmd_profile("book", "offline")
@@ -1148,6 +1168,14 @@ class Backend(unittest.TestCase):
             with self.assertRaisesRegex(self.m.Fail, "make room"), self.m.Lock():
                 pass
             self.m.cmd_cleanup()   # which can make room, still works
+            self.m.RUN.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(self.m, "stop") as stopped, mock.patch.object(self.m, "load_manager") as loaded, mock.patch.object(self.m, "run"), \
+                    mock.patch.object(self.m, "manager_answers", side_effect=[False, False, True] * 2), mock.patch.object(self.m, "say"):
+                self.m.cmd_service("stop", "book")   # and the ways to it
+                self.m.cmd_restart_manager(False)
+                self.m.cmd_open()
+                self.m.cmd_break_glass()
+            self.assertEqual((stopped.call_count, loaded.call_count), (1, 3))
         self.assertFalse((vm / "restore.new").exists())
 
     def test_lock_inherit_shared_busy_and_errno(self) -> None:
