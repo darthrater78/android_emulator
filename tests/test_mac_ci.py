@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -43,11 +44,20 @@ class MacCi(unittest.TestCase):
             with self.assertRaises(self.m.Fail, msg=str(change)):
                 self.m.refuse_others({**self.ours, **change})
 
-    def follow(self, jobs: list[dict[str, Any]], one_job: Any, polls: int = 2) -> Any:
-        runs = [self.ours] * polls + [{**self.ours, "status": "completed", "conclusion": "success"}]
-        answers = lambda path, *a: {"jobs": jobs} if "/jobs" in path else runs.pop(0) if len(runs) > 1 else runs[0]   # noqa: E731
-        with mock.patch.object(self.m, "gh", side_effect=answers), mock.patch.object(self.m, "one_job", side_effect=one_job) as job, \
-                mock.patch.object(self.m.stop, "wait"):
+    def follow(self, jobs: list[dict[str, Any]], one_job: Any, polls: int = 2, until: Any = None) -> Any:
+        """The run ends after so many polls, or once `until` is true."""
+        left = [None] * polls
+
+        def answers(path: str, *_: str) -> Any:
+            if "/jobs" in path:
+                return {"jobs": jobs}
+            if (until and not until()) or (not until and left):
+                left[:1] = []
+                return self.ours
+            return {**self.ours, "status": "completed", "conclusion": "success"}
+        real = self.m.stop.wait
+        quick = mock.patch.object(self.m.stop, "wait", side_effect=lambda s: time.sleep(0.001) if s == 5 else real(s))   # 5: between two polls
+        with mock.patch.object(self.m, "gh", side_effect=answers), mock.patch.object(self.m, "one_job", side_effect=one_job) as job, quick:
             try:
                 return self.m.follow(self.work, 5), job
             except self.m.Fail as e:
@@ -57,7 +67,7 @@ class MacCi(unittest.TestCase):
         def job(i: int, label: str, status: str = "queued") -> dict[str, Any]:
             return {"id": i, "status": status, "labels": [label]}
         jobs = [job(1, "aemu-macos-15-5"), job(2, "aemu-macos-26-5"), job(6, "macos-15"),
-                job(7, "aemu-macos-15-5", "in_progress")]
+                job(7, "aemu-macos-15-5", "in_progress"), job(8, "aemu--5", "completed")]
         result, taken = self.follow(jobs, None)
         self.assertEqual((result, sorted(c.args[2:] for c in taken.call_args_list)), ("success", [(1, "15"), (2, "26")]))
 
@@ -67,21 +77,39 @@ class MacCi(unittest.TestCase):
         self.assertTrue(self.m.stop.is_set())
 
     def test_two_vms_at_a_time(self) -> None:
-        gate = threading.Event()
         jobs = [{"id": i, "status": "queued", "labels": ["aemu-macos-15-5"]} for i in range(5)]
-        seen: list[int] = []
+        now, most, done, lock = 0, 0, [], threading.Lock()
 
         def work(_work: Path, _run: int, job: int, _version: str) -> None:
-            seen.append(job)
-            gate.wait(5)
-        threading.Timer(0.2, gate.set).start()
-        with mock.patch.object(self.m, "VMS_AT_ONCE", 2):
-            self.follow(jobs, work, polls=3)
-        self.assertEqual(len(seen), 2)
+            nonlocal now, most
+            with lock:
+                now += 1
+                most = max(most, now)
+            time.sleep(0.02)
+            with lock:
+                now -= 1
+                done.append(job)
+        result, _ = self.follow(jobs, work, until=lambda: len(done) == 5)
+        self.assertEqual((result, most, sorted(done)), ("success", 2, [0, 1, 2, 3, 4]))   # the others follow
 
     def test_a_failure_counts_even_if_the_run_ended_well(self) -> None:
-        result, _ = self.follow([{"id": 1, "status": "queued", "labels": ["aemu-macos-15-5"]}], self.m.Fail("a VM is left"), polls=1)
+        ended = self.m.stop
+        def work(*_: Any) -> None:
+            ended.wait(9)   # until follow() has seen the end of the run
+            raise self.m.Fail("a VM is left")
+        result, _ = self.follow([{"id": 1, "status": "queued", "labels": ["aemu-macos-15-5"]}], work, polls=1)
         self.assertEqual(str(result), "a VM is left")
+
+    def test_giving_up_is_no_failure(self) -> None:
+        ended = self.m.stop
+        def work(*_: Any) -> None:
+            ended.wait(9)
+            raise self.m.Stopped("job-1")
+        self.assertEqual(self.follow([{"id": 1, "status": "queued", "labels": ["aemu-macos-15-5"]}], work, polls=1)[0], "success")
+        self.m.stop.set()   # stopped before it began
+        self.assertEqual(str(self.follow([], None)[0]), "stopped")
+        with self.assertRaises(self.m.Stopped):
+            self.m.Vm(self.work, "26", "job-1").wait(lambda: False, 9, "no desktop session")
 
     def test_an_unknown_label_is_a_failure(self) -> None:
         for label in ("aemu-macos-15-large-5", "aemu-macos-15-55", "aemu-macos-15"):   # the second is another run's
@@ -187,6 +215,7 @@ class MacCi(unittest.TestCase):
         self.assertEqual(order, ["vm deleted", "runner 77 removed"])   # GitHub keeps a runner that is still at work
         self.assertIn("labels[]=aemu-macos-26-5", gh.call_args.args)
         self.assertIn("echo 5 > ~/only-run", vm.run.call_args.args[0])
+        self.assertIn("only-this-run.sh", vm.run.call_args.args[0])
         self.assertNotIn("secret", vm.run.call_args.args[0])   # over stdin, not on a command line
         self.assertEqual(self.one_job(well=False)[0], ["vm deleted", "runner 77 removed", "failed"])
         self.assertEqual(self.one_job(status="completed")[0], ["vm deleted"])   # cancelled meanwhile: no runner at all

@@ -60,7 +60,7 @@ in_vm <<'V'
 set -eo pipefail
 touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
 for try in 1 2 3 4 5 6; do
-  label="$(softwareupdate -l 2>/tmp/su.err | sed -n 's/^\* Label: \(Command Line Tools.*\)/\1/p' | sort -V | tail -1)"
+  label="$(softwareupdate -l 2>/tmp/su.err | sed -n 's/^\* Label: \(Command Line Tools.*\)/\1/p' | sort -V | tail -1 || true)"
   [ -z "$label" ] || break
   echo "ERROR: Apple's update server gave no developer tools (try $try of 6): $(grep -v '^$' /tmp/su.err | head -1)"; sleep 15
 done
@@ -104,7 +104,7 @@ sudo mkdir -p /usr/local/bin /opt/ci; sudo install -m 755 "gh_${GH_VER}_macOS_ar
 cat > /tmp/only-this-run <<'H'
 #!/bin/bash
 # The runner calls this before a job's first step. A job of any other run than the one this VM is for stops here.
-[ "$GITHUB_RUN_ID" = "$(cat "$HOME/only-run")" ] || { echo "this VM is for another run"; exit 1; }
+[ -n "$GITHUB_RUN_ID" ] && [ "$GITHUB_RUN_ID" = "$(cat "$HOME/only-run")" ] || { echo "this VM is for another run"; exit 1; }
 H
 sudo install -m 755 -o root -g wheel /tmp/only-this-run /opt/ci/only-this-run.sh; rm /tmp/only-this-run
 sudo mdutil -a -i off >/dev/null 2>&1 || true   # nobody searches in here

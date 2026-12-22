@@ -66,6 +66,7 @@ jobs:
           npm audit --audit-level=high
           bash tools/build.sh
           clang --analyze -Xclang -analyzer-werror -o /dev/null src/macos/netfilter.c
+          clang --analyze -DCI_VM -Xclang -analyzer-werror -o /dev/null src/macos/netfilter.c
           bash tools/test.sh
 
       - name: Upload test artifact

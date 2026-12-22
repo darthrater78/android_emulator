@@ -48,6 +48,10 @@ class Fail(Exception):
     pass
 
 
+class Stopped(Exception):
+    """Given up because something else ended it: no failure of its own."""
+
+
 def say(msg: str) -> None:
     print(f"[mac-ci {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -151,7 +155,9 @@ class Vm:
     def wait(self, ready: Any, seconds: int, problem: str) -> None:
         end = time.monotonic() + seconds
         while not ready():
-            if stop.is_set() or time.monotonic() > end or self.child is None or self.child.poll() is not None:
+            if stop.is_set():
+                raise Stopped(self.name)
+            if time.monotonic() > end or self.child is None or self.child.poll() is not None:
                 raise Fail(f"{self.name}: {problem}")
             time.sleep(0.5)
 
@@ -189,12 +195,13 @@ class Vm:
         return False, "" if stop.is_set() else self.run("tail -n 40 ~/runner.log").stdout
 
     def __exit__(self, *_: object) -> None:
-        said = self.lima("stop", "-f", self.name)
+        self.lima("stop", "-f", self.name)
         if self.child and self.child.poll() is None:   # with everything it started
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):   # macOS says "not permitted" of one that just ended
+            with contextlib.suppress(OSError):   # macOS says "not permitted" of one that just ended
                 os.killpg(self.child.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 self.child.wait(30)
-        said = self.lima("delete", "-f", self.name) or said
+        said = self.lima("delete", "-f", self.name)
         if (HOME / "vm" / self.name).exists():
             say(f"ERROR: {self.name} is still there, delete {HOME / 'vm' / self.name}: {said.stderr.strip()[-300:]}")
         else:
@@ -211,8 +218,10 @@ def one_job(work: Path, run_id: int, job_id: int, version: str) -> None:
             made = gh(f"repos/{REPO}/actions/runners/generate-jitconfig", "-X", "POST", "-f", f"name={vm.name}-{int(time.time())}", "-F", "runner_group_id=1",
                       "-f", f"labels[]=aemu-macos-{version}-{run_id}", "-f", "work_folder=_work")
             runner = made["runner"]["id"]
-            if vm.run(f"umask 077; echo {run_id} > ~/only-run; cat > ~/jit", made["encoded_jit_config"]).returncode != 0:
-                raise Fail(f"{vm.name}: its runner couldn't be set up")
+            # Not without the VM's own check of which run a job belongs to: an older clean VM doesn't have it.
+            if vm.run("set -e; umask 077; grep -q only-this-run.sh /opt/ci/runner.plist; test -x /opt/ci/only-this-run.sh; "
+                      f"echo {run_id} > ~/only-run; cat > ~/jit", made["encoded_jit_config"]).returncode != 0:
+                raise Fail(f"{vm.name}: its runner couldn't be set up. Is the clean VM up to date (tools/mac-ci-setup.sh --tools)?")
             say(f"{vm.name} is online for one job")
             well, log = vm.in_desktop()
             if not well and not stop.is_set():
@@ -231,10 +240,13 @@ def follow(work: Path, run_id: int) -> str:
     label = re.compile(rf"^aemu-macos-(\d+)-{run_id}$")
     threads: dict[int, threading.Thread] = {}
     failures: list[BaseException] = []
+    run: dict[str, Any] = {}
 
     def work_on(job_id: int, version: str) -> None:
         try:
             one_job(work, run_id, job_id, version)
+        except Stopped:
+            pass
         except BaseException as e:   # handed to the main thread, which stops everything
             failures.append(e)
             stop.set()
@@ -247,11 +259,13 @@ def follow(work: Path, run_id: int) -> str:
                 break
             for job in gh(f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100")["jobs"]:
                 version = next((m.group(1) for m in map(label.match, job["labels"]) if m), None)
+                if job["status"] != "queued":   # a skipped job has a label with nothing filled in
+                    continue
                 if not version and any(x.startswith("aemu-") for x in job["labels"]):
                     raise Fail(f"no VM fits {job['labels']}: ci.yml and this script don't agree")
                 if stop.is_set():
                     break
-                if version and job["status"] == "queued" and job["id"] not in threads and sum(t.is_alive() for t in threads.values()) < VMS_AT_ONCE:
+                if version and job["id"] not in threads and sum(t.is_alive() for t in threads.values()) < VMS_AT_ONCE:
                     threads[job["id"]] = threading.Thread(target=work_on, args=(job["id"], version))
                     threads[job["id"]].start()
             stop.wait(5)
@@ -261,7 +275,7 @@ def follow(work: Path, run_id: int) -> str:
             t.join()
     if failures:
         raise failures[0]
-    if run["status"] != "completed":
+    if run.get("status") != "completed":
         raise Fail("stopped")
     return str(run["conclusion"])
 
