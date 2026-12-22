@@ -198,6 +198,26 @@ class Backend(unittest.TestCase):
         with self.assertRaisesRegex(self.m.Fail, "isn't on the list"):
             self.m.cmd_remove_extension("book", ext)
 
+    def test_saved_extensions_outlive_the_device(self) -> None:
+        ext, url = "ddkjiahejlhfcafbddmgiahcphecmpfh", "https://a.example/u.xml?a=b"
+        self.chromebook()
+        go = lambda *args: self.m.dispatch(self.m.parser().parse_args(args))
+        go("--install-extension", "book", "--extension-id", ext, "--update-url", url, "--save-as=--mine")
+        go("--install-extension", "book", "--extension-id", "b" * 32, "--save-as=Other")
+        self.assertEqual(self.m.saved_extensions(), [{"id": ext, "url": url, "name": "--mine"}, {"id": "b" * 32, "url": self.m.STORE_UPDATES, "name": "Other"}])
+        self.assertEqual(self.m.SAVED_EXTENSIONS_FILE.stat().st_mode & 0o777, 0o600)
+        go("--remove", "book", "--purge", "--yes")
+        self.assertEqual(len(self.m.saved_extensions()), 2)
+        self.m.save_extension(ext, None, "Renamed")   # the same extension: changed, not listed twice
+        self.assertEqual([x["name"] for x in self.m.saved_extensions()], ["Other", "Renamed"])
+        go("--forget-extension", ext)
+        self.assertEqual([x["name"] for x in self.m.saved_extensions()], ["Other"])
+        for args in ((ext, "http://a.example", "x"), ("x", url, "x"), (ext, url, " "), (ext, url, "y" * 41)):
+            with self.assertRaises(self.m.Fail):
+                self.m.save_extension(*args)
+        with self.assertRaises(self.m.Fail):
+            go("--forget-extension", ext)
+
     def test_chromebook_refuses_what_only_android_has(self) -> None:
         self.chromebook()
         for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--set-profile", "book", "--net-profile", "offline"], ["--rotate", "book"]):

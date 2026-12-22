@@ -470,6 +470,7 @@ class Req:
 
 EXTENSION_RE = re.compile(r"^(?:https://chromewebstore\.google\.com/detail/(?:[^/?#\s]+/)?)?([a-p]{32})(?:[/?#]\S*)?\Z")
 UPDATE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?/[A-Za-z0-9._~/?=&%+-]{0,300}\Z")   # as in src/macos/aemu.py
+LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,40}\Z")   # as in src/macos/aemu.py
 STORE_UPDATES = "https://clients2.google.com/service/update2/crx"
 VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")   # an Android API level, such as 37.2
 NET_PROFILES = ("home", "outside", "restricted", "offline")   # as in src/macos/aemu.py
@@ -538,9 +539,24 @@ def asked_extension(r: Req) -> tuple[str, str]:
     return m.group(1), url
 
 
+def save_as(r: Req) -> list[str]:
+    """--save-as, when it should also go into the user's own list."""
+    label = str(r.data.get("save_as") or "").strip()
+    if label and not LABEL_RE.match(label):
+        raise ValueError("Use a name of up to 40 characters.")
+    return [f"--save-as={label}"] if label else []   # one argument, so a name can't pass for an option
+
+
+def act_forget_extension(r: Req) -> Action:
+    m = EXTENSION_RE.match(str(r.data.get("extension") or ""))
+    if not m:
+        raise ValueError("Choose an extension.")
+    return "quick", ["--forget-extension", m.group(1)], "Forget a saved extension"
+
+
 def act_book_extension(r: Req) -> Action:
     n, (ext, url) = r.name(), asked_extension(r)
-    return "job", ["--install-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []), f"Add extension to {n}"
+    return "job", ["--install-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []) + save_as(r), f"Add extension to {n}"
 
 
 def act_remove_extension(r: Req) -> Action:
@@ -553,10 +569,10 @@ def act_remove_extension(r: Req) -> Action:
 def act_extension(r: Req) -> Action:
     n, (ext, url) = r.name(), asked_extension(r)
     if r.data.get("lock"):
-        return "job", ["--lock-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []), f"Lock extension on {n}"
+        return "job", ["--lock-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []) + save_as(r), f"Lock extension on {n}"
     if url and url != STORE_UPDATES:
         raise ValueError("An extension from another update URL can only be installed locked.")
-    return "job", ["--install-extension", n, "--extension-id", ext], f"Install extension on {n}"
+    return "job", ["--install-extension", n, "--extension-id", ext] + save_as(r), f"Install extension on {n}"
 
 
 def act_unlock_extension(r: Req) -> Action:
@@ -686,6 +702,7 @@ ACTIONS = {
     "unlock-extension": act_unlock_extension,
     "book-extension": act_book_extension,
     "remove-extension": act_remove_extension,
+    "forget-extension": act_forget_extension,
     "profile": act_profile,
     "upgrade": act_upgrade,
     "snapshot": act_snapshot,
@@ -1280,6 +1297,10 @@ class Handler(BaseHTTPRequestHandler):
         code, out, err = setup(["--extensions", n, "--json"], timeout=60)
         return self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
 
+    def get_saved_extensions(self) -> None:
+        code, out, err = setup(["--saved-extensions", "--json"])
+        self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
+
     def get_versions(self) -> None:
         code, out, err = setup(["--android-versions", "--json"], timeout=90)
         self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
@@ -1301,7 +1322,7 @@ class Handler(BaseHTTPRequestHandler):
     GET_ROUTES: dict[str, Any] = {
         "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/chromebook.js": get_static, "/scrcpy-server": get_scrcpy_server,
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs,
-        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
+        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/saved-extensions": get_saved_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
     }
     LOCAL_GET_ROUTES: dict[str, Any] = {
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs, "/api/diagnostics": get_diagnostics, "/api/updates": get_updates,

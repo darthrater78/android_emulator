@@ -357,6 +357,9 @@ class Manager(unittest.TestCase):
                  ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/u.xml?a=b"},
                   ["--install-extension", "a", "--extension-id", ext, "--update-url", "https://a.example/u.xml?a=b"]),
                  ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/$(id)"}, None),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "save_as": " --purge é "}, ["--install-extension", "a", "--extension-id", ext, "--save-as=--purge é"]),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "x" * 41}, None), ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "a\nb"}, None),
+                 ({"action": "forget-extension", "extension": ext}, ["--forget-extension", ext]), ({"action": "forget-extension", "extension": "../x"}, None),
                  ({"action": "remove-extension", "name": "a", "extension": ext}, ["--remove-extension", "a", "--extension-id", ext]),
                  ({"action": "remove-extension", "name": "a", "extension": "../x"}, None)]
         out = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "src/webui/server.py")], input=json.dumps([c[0] for c in cases]),

@@ -66,6 +66,7 @@ TLS = BASE / "tls"
 WEB_STATE = STATE / "web"
 DEVICES_FILE = STATE / "devices.json"
 SETTINGS_FILE = STATE / "settings.json"
+SAVED_EXTENSIONS_FILE = STATE / "extensions.json"
 LOCK_FILE = STATE / "lock"
 ADB_SOCK = RUN / "adb.sock"
 PORT_FILE = RUN / "manager.port"   # its size is the manager's port, which the filter keeps Android away from
@@ -132,6 +133,7 @@ USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
 EXTENSION_RE = re.compile(r"^[a-p]{32}\Z")   # a Chrome Web Store ID
 UPDATE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?/[A-Za-z0-9._~/?=&%+-]{0,300}\Z")   # no quotes, spaces or ";"
 IMAGE_RE = re.compile(rf"^(\d{{2,3}}(?:\.\d{{1,2}})?)/({PLAYSTORE}|{PLAYSTORE_16K}|{DESKTOP})\Z")   # "37.2/google_apis_playstore"
+LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,40}\Z")   # the name of a saved extension, in anyone's own words
 VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")
 VM_RE = re.compile(r"^cb[1-9]\d?\Z")       # a Chromebook's VM
 HEX_RE = re.compile(r"^[0-9a-f]{40}\Z|^[0-9a-f]{64}\Z")
@@ -1808,6 +1810,39 @@ def chrome_has(d: dict[str, Any], user: str, ext: str) -> bool:
     return ext in adb_out(d, f"su 0 ls /data/user/{user}/com.android.chrome/app_chrome/Default/Extensions").split()
 
 
+def saved_extensions() -> list[dict[str, str]]:
+    """The user's own list, for any device: it outlives resets and removed devices."""
+    data = read_json(SAVED_EXTENSIONS_FILE, [])
+    return [{"id": x["id"], "url": x["url"], "name": x["name"]} for x in (data if isinstance(data, list) else [])
+            if isinstance(x, dict) and all(isinstance(x.get(k), str) for k in ("id", "url", "name"))
+            and EXTENSION_RE.match(x["id"]) and UPDATE_URL_RE.match(x["url"]) and LABEL_RE.match(x["name"])]
+
+
+def save_extension(ext: str, url: str | None, label: str) -> None:
+    """Adds it, or changes its name and address."""
+    label, url = label.strip(), url or STORE_UPDATES
+    if not EXTENSION_RE.match(ext) or not UPDATE_URL_RE.match(url):
+        raise Fail("Saving needs a Chrome extension ID (32 letters, a to p) and an https update URL.")
+    if not LABEL_RE.match(label):
+        raise Fail("Give it a name of up to 40 characters.")
+    kept = [x for x in saved_extensions() if x["id"] != ext] + [{"id": ext, "url": url, "name": label}]
+    write_json(SAVED_EXTENSIONS_FILE, sorted(kept, key=lambda x: x["name"].casefold()))
+    say(f"Saved {label} for your other devices.")
+
+
+def cmd_saved_extensions(as_json: bool) -> None:
+    saved = saved_extensions()
+    print(json.dumps(saved) if as_json else "\n".join(f"{x['name']}  {x['id']}  {x['url']}" for x in saved) or "No saved extensions.")
+
+
+def cmd_forget_extension(ext: str) -> None:
+    saved = saved_extensions()
+    if ext not in {x["id"] for x in saved}:
+        raise Fail(f"{ext} isn't saved.")
+    write_json(SAVED_EXTENSIONS_FILE, [x for x in saved if x["id"] != ext])
+    say("Forgotten. Devices that have it keep it.")
+
+
 def cmd_lock_extension(name: str, ext: str, url: str | None) -> None:
     """Chrome's own ExtensionInstallForcelist policy: installs it by itself, and nobody can remove it in Chrome."""
     url = url or STORE_UPDATES
@@ -2391,6 +2426,8 @@ def parser() -> argparse.ArgumentParser:
     add("--cleanup", action="store_true"), add("--uninstall", action="store_true")
     add("--keyboard-on"), add("--keyboard-off"), add("--animations-on"), add("--animations-off")
     add("--rotate", metavar="NAME"), add("--display"), add("--display-density"), add("--display-size")
+    add("--save-as", metavar="LABEL", help="with an extension to install or lock: keeps it in your list for other devices")
+    add("--saved-extensions", action="store_true"), add("--forget-extension", metavar="ID")
     add("--remove-extension", metavar="NAME", help="with --extension-id, for a Chromebook"), add("--install-extension", metavar="NAME"), add("--extension-id", default="")
     add("--lock-extension", metavar="NAME", help="with --extension-id, and --update-url if it isn't in the Web Store")
     add("--unlock-extension", metavar="NAME"), add("--extensions", metavar="NAME"), add("--update-url")
@@ -2439,6 +2476,8 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.unlock_extension, lambda: cmd_unlock_extension(a.unlock_extension, a.extension_id)),
         (a.extensions, lambda: cmd_extensions(a.extensions, a.json)),
         (a.install_extension, lambda: cmd_extension(a.install_extension, a.extension_id, a.update_url)),
+        (a.saved_extensions, lambda: cmd_saved_extensions(a.json)),
+        (a.forget_extension, lambda: cmd_forget_extension(a.forget_extension)),
         (a.remove_extension, lambda: cmd_remove_extension(a.remove_extension, a.extension_id)),
         (a.set_address, lambda: cmd_address(a.web_ui_ip, a.web_ui_port)),
         (a.restart_manager, lambda: cmd_restart_manager(a.delay)),
@@ -2468,6 +2507,8 @@ def dispatch(a: argparse.Namespace) -> int:
     for option in ANDROID_ONLY:
         if (name := getattr(a, option)) and is_chromebook(find_device(name)):
             raise Fail(f"{name} is a Chromebook: --{option.replace('_', '-')} is for Android devices.")
+    if a.save_as is not None:   # before installing: a failed install can then be tried again from the list
+        save_extension(a.extension_id, a.update_url, a.save_as)
     for cond, fn in simple:
         if cond:
             fn()

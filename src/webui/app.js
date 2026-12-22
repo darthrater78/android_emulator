@@ -443,21 +443,46 @@ async function addDialog(type) {
 
 const STORE_UPDATES = "https://clients2.google.com/service/update2/crx";
 
+// The user's own list of extensions, the same for every device, each installed with one click.
+async function savedExtensions(inst, box, have) {
+  const install = (x) => async () => {
+    const other = x.url !== STORE_UPDATES, book = isChromebook(inst);
+    $("#dlg").close();   // Android takes an extension from another address only locked
+    await doAction({ action: book ? "book-extension" : "extension", name: inst.name, extension: x.id, url: other ? x.url : "", lock: other && !book });
+  };
+  try {
+    const saved = await api("/api/saved-extensions");
+    box.replaceChildren(...(saved.length ? [el("h3", {}, "Saved"), el("div", { class: "rows" }, saved.map((x) => el("div", { class: "row-btn row-fact" },
+      el("span", { class: "row-text" }, x.name, el("span", { class: "small muted" }, x.url === STORE_UPDATES ? "Chrome Web Store" : `From ${new URL(x.url).host}`)),
+      btn(have().has(x.id) ? "On this device" : "Install", install(x), "btn", { "aria-label": `Install ${x.name}`, disabled: have().has(x.id) || busy() }),
+      btn("Forget", async () => {
+        try { await api("/api/action", { action: "forget-extension", extension: x.id }); savedExtensions(inst, box, have); } catch (e) { toast(e.message); }
+      }, "btn btn-danger", { "aria-label": `Forget ${x.name}` }))))] : []));
+  } catch (e) { box.replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+const saveField = () => field("Save as (optional)", el("input", { name: "save_as", autocomplete: "off", maxlength: 40, placeholder: "for example: Our extension" }),
+  "Give it a name to keep it on this page, for your other devices and after a reset.");
+
 async function extensionDialog(inst) {
+  const saved = el("div", { class: "field" });
+  let have = new Set();
   const locked = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for locked extensions…"));
   const url = field("Update URL", el("input", { name: "url", autocomplete: "off", value: STORE_UPDATES }), "The Chrome Web Store's. Change it only for an extension that is hosted elsewhere.");
   url.hidden = true;
   const lock = el("input", { type: "checkbox", name: "lock", value: "1", onchange: () => { url.hidden = !lock.checked; } });
   dialog(`Chrome extensions on ${inst.name}`, [
-    locked,
+    locked, saved,
     field("Add one: Web Store link, ID, or ID;update URL", el("input", { name: "extension", required: true, autocomplete: "off", placeholder: "https://chromewebstore.google.com/detail/…" })),
     el("label", { class: "check" }, lock, "Lock it: Chrome installs it by itself, and it can't be removed in Chrome"),
-    url,
+    url, saveField(),
     el("p", { class: "hint" }, "Installing accepts the permissions it asks for. Takes up to a minute; leave the desktop alone meanwhile. ",
       "The first lock puts Google's Test DPC app on this device, and Chrome then says it is managed. Do that before signing in to a Google account there."),
-  ], "Install", (f) => doAction({ action: "extension", name: inst.name, extension: f.get("extension"), lock: f.get("lock") === "1", url: f.get("lock") === "1" ? f.get("url") : "" }));
+  ], "Install", (f) => doAction({ action: "extension", name: inst.name, extension: f.get("extension"), lock: f.get("lock") === "1", url: f.get("lock") === "1" ? f.get("url") : "", save_as: f.get("save_as") }));
+  savedExtensions(inst, saved, () => have);
   try {
     const list = await api(`/api/extensions?name=${encodeURIComponent(inst.name)}`);
+    have = new Set(list.map((x) => x.id));
+    savedExtensions(inst, saved, () => have);
     locked.replaceChildren(...list.map((x) => el("div", { class: "row-btn row-fact" },
       el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id), el("span", { class: "small muted" }, `Locked${x.installed ? "" : ", not installed yet"}${x.store ? "" : `, from ${x.url}`}`)),
       btn("Unlock", () => { $("#dlg").close(); doAction({ action: "unlock-extension", name: inst.name, extension: x.id }); }, "btn btn-danger", { "aria-label": `Unlock and remove ${x.id}` }))));
@@ -466,16 +491,21 @@ async function extensionDialog(inst) {
 
 // A Chromebook lists its extensions by itself, also while it is off, and ChromeOS installs them when it opens.
 async function bookExtensionDialog(inst) {
-  const listed = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for its extensions…")), up = inst.state === "active";
+  const listed = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for its extensions…")), up = inst.state === "active", saved = el("div", { class: "field" });
+  let have = new Set();
   dialog(`Extensions on ${inst.name}`, [
-    listed,
+    listed, saved,
     field("Add one: Web Store link, ID, or ID;update URL", el("input", { name: "extension", required: true, autocomplete: "off", placeholder: "https://chromewebstore.google.com/detail/…" })),
     field("Update URL", el("input", { name: "url", autocomplete: "off", placeholder: STORE_UPDATES }), "Leave empty for the Chrome Web Store. Fill it in for an extension that is hosted elsewhere."),
+    saveField(),
     el("p", { class: "hint" }, up ? "Adding or removing one closes the Chromebook's windows and opens ChromeOS again. " : "It is installed when the Chromebook starts. ",
       "Adding accepts the permissions it asks for. Remove it here too, not in ChromeOS: once removed there, it only comes back after a reset."),
-  ], "Add", (f) => doAction({ action: "book-extension", name: inst.name, extension: f.get("extension"), url: f.get("url") }));
+  ], "Add", (f) => doAction({ action: "book-extension", name: inst.name, extension: f.get("extension"), url: f.get("url"), save_as: f.get("save_as") }));
+  savedExtensions(inst, saved, () => have);
   try {
     const list = await api(`/api/extensions?name=${encodeURIComponent(inst.name)}`);
+    have = new Set(list.map((x) => x.id));
+    savedExtensions(inst, saved, () => have);
     listed.replaceChildren(...list.map((x) => el("div", { class: "row-btn row-fact" },
       el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id),
         el("span", { class: "small muted" }, `${x.installed ? "Installed" : up ? "Not installed yet" : "Installed at the next start"}${x.store ? "" : `, from ${x.url}`}`)),
