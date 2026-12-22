@@ -280,7 +280,7 @@ Google Sans Flex (OFL, `src/webui/font`), Android's own typeface, served by the 
 ## Layout
 
 - **Devices** (left, `spacing.rail`): one rounded card per device with a small wallpaper in its shape, faded when stopped; under them Add a device; at the bottom memory, disk and the links.
-- **Place** (middle): heading, network switch and everyday buttons, then the device as large as fits, on the bottom edge. For a tall device the heading stands beside it, so the device gets the full height.
+- **Place** (middle): heading, network switch, Force internal DNS and everyday buttons, then the device as large as fits, on the bottom edge. For a tall device the heading stands beside it, so the device gets the full height.
 - **Details** (right, `spacing.panel`, can be hidden): Restart and Stop, then three tabs. *Controls* acts on the running device, *Manage* changes the device itself, *Info* only tells. New items go in the tab that fits, never above the tabs.
 - **This Mac** (`/local`): a green band with the robot, then one 840px column of sections. No screens, nothing destructive.
 
@@ -307,6 +307,7 @@ Plain, short labels in sentence case. The heading may play ("Out and about"); th
 - **Device frame:** `frame` with a 2px `frame-edge` line; takes the video's proportions, also when the device rotates. Back, Home and Recent apps are 60px pills in its base, on phones and tablets; a desktop has its shelf there, so they are icons in the heading.
 - **Chromebook:** the same frame as a desktop. It has the same network switch, and Launcher and Full screen in the heading instead of Android's buttons. The robot stays, since the page is Android's.
 - **Release notes:** on the Updates screen, in a `side` box inside the card with a scroll of its own; headings, lists, bold, code and links only.
+- **Force internal DNS:** a checkbox in a `side` pill by the network switch, with a "What's this?" link in the accent. The link opens a 340px `side` box on hover, focus or tap, which may cover the picture while it is open.
 - **Rows:** at least 58px, the whole row clickable: name, a hint or value under it, then an arrow if it opens a dialog or a switch if it is on or off.
 - **Focus:** 3px solid `text` around every control.
 - **Pictures** are in `art.svg`, coloured by the page's variables.
@@ -317,7 +318,7 @@ Plain, short labels in sentence case. The heading may play ("Out and about"); th
 - Do offer the plain background (Settings): no shapes, no robot.
 - Do end a button that opens a dialog with an ellipsis.
 - Do show a switch's current state in its label, as one button.
-- Don't put anything over the device's picture or its three buttons.
+- Don't put anything over the device's picture or its three buttons, except an explanation while someone points at its link.
 - Don't use another profile's colour, or a colour outside these tokens.
 - Don't dress the robot for anything but the network or a stopped device.
 - Don't use emoji, or icon-only buttons without an `aria-label`.

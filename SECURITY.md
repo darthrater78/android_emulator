@@ -60,6 +60,7 @@ How this project was built with regard to security, in statements you can check 
 
 ## Changes
 
+- 2026-12-22, network profiles for Chromebooks (2026.12.22): Lima gave its VMs a second DNS server that answers from the Mac's settings. A Chromebook no longer uses it, and in Offline the network filter refuses its lookups too.
 - 2026-12-21, Chromebooks (2026.12.21-3): before they were added, a Lima VM was found to reach the Mac's localhost, the manager's page without a sign-in included. The network filter now runs inside Lima too, and a Chromebook doesn't run without it.
 - 2026-12-21, release notes on the Updates screen (2026.12.21-3): text from GitHub is shown as text only, never as HTML, and only its `https` links work.
 - 2026-12-21, the page for this Mac without a sign-in: before it was added, Android apps were found to reach the Mac's localhost through 10.0.2.2, so the network filter now refuses the manager's port in every profile, every device needs the filter to run, and the page stays shut otherwise. Break-glass access replaces the reset that opened the first-password form to the whole network.

@@ -191,12 +191,16 @@ async function doAction(body) {
     else if (body.action === "autostart") toast(`${body.name} starts ${body.on ? "when you log in to this Mac" : "only when you start it"}.`);
     else if (body.action === "rotate") { /* the picture shows it */ }
     else if (body.action === "profile") toast(`${body.name} now uses the ${body.profile} network profile.`);
+    else if (body.action === "dns") toast(`Force internal DNS is ${body.dns === "network" ? "on" : "off"}. Devices use it from their next start.`);
     else if (body.action === "display") toast(`Display updated on ${body.name}.`);
     else toast(`${body.action} ${body.name}: done`);
   } catch (e) {
     toast(e.message);
+    refresh();
+    return false;
   }
   refresh();
+  return true;
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -425,6 +429,9 @@ async function updatesDialog(res) {
 // ---------------------------------------------------------------- settings
 const WINDOWS = [["minimized", "Minimized to the Dock"], ["hidden", "Hidden: only in the browser"], ["normal", "Open on the desktop"]];
 
+const DNS_WHY = "Turn it on if your network controls DNS: for example, your firewall blocks outside DNS servers, or your own server filters or knows internal names. "
+  + "Devices then get only the servers your network hands out, even if this Mac or a VPN on it uses others. Off: devices use whatever this Mac uses.";
+
 function settingsFields() {
   const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
   return [
@@ -434,8 +441,7 @@ function settingsFields() {
     el("datalist", { id: "zones" }, zones.map((z) => el("option", { value: z }))),
     el("div", { class: "field" },
       el("label", { class: "check" }, el("input", { type: "checkbox", name: "dns", value: "network", checked: S?.settings?.dns === "network", "aria-describedby": "dns-hint" }), "Force internal DNS"),
-      el("p", { class: "hint", id: "dns-hint" }, "On: devices look names up only with the DNS servers your own network hands out, even if this Mac is set to others or a VPN on it brings its own. ",
-        "For networks with a DNS server of their own, for internal names or filtering. Off: devices use whatever this Mac uses.")),
+      el("p", { class: "hint", id: "dns-hint" }, DNS_WHY)),
     el("label", { class: "check" }, el("input", { type: "checkbox", name: "restart", value: "1" }), "Restart all devices now to apply it (otherwise at their next start)"),
   ];
 }

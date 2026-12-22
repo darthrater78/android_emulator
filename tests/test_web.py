@@ -360,6 +360,7 @@ class Manager(unittest.TestCase):
                  ({"action": "book-extension", "name": "a", "extension": ext, "save_as": " --purge é "}, ["--install-extension", "a", "--extension-id", ext, "--save-as=--purge é"]),
                  ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "x" * 41}, None), ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "a\nb"}, None),
                  ({"action": "settings", "tz": "UTC", "dns": "network"}, ["--tz", "UTC", "--dns", "network"]), ({"action": "settings", "tz": "UTC", "dns": "8"}, None),
+                 ({"action": "dns", "dns": "network"}, ["--dns", "network"]), ({"action": "dns", "dns": "mac"}, ["--dns", "mac"]), ({"action": "dns"}, None), ({"action": "dns", "dns": "--yes"}, None),
                  ({"action": "update-linux", "name": "a"}, ["--update-linux", "a"]), ({"action": "update-chromeos", "name": "--all"}, None),
                  ({"action": "forget-extension", "extension": ext}, ["--forget-extension", ext]), ({"action": "forget-extension", "extension": "../x"}, None),
                  ({"action": "remove-extension", "name": "a", "extension": ext}, ["--remove-extension", "a", "--extension-id", ext]),

@@ -78,13 +78,19 @@ hr { border: 0; border-top: 1px solid var(--card); margin: 4px 0; width: 100%; }
 
 .place { position: relative; flex: 1; min-width: 0; overflow: hidden; background: var(--stage); display: flex; flex-direction: column; gap: var(--s-md); padding: 22px 26px; }
 .shapes { position: absolute; inset: 0; width: 100%; height: 100%; }
-.place-head { position: relative; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s-md) var(--s-lg); }
+.place-head { position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s-md) var(--s-lg); }
 .place-title { flex: 1 1 280px; } .place-title h2 { font-size: 40px; font-weight: 800; line-height: 1.05; } .place-title p { font-size: 16px; font-weight: 500; line-height: 1.4; margin-top: 6px; }
 .place .btn:not(.segment):not(.nav-btn):not(.btn-primary) { background: var(--side); } .place .btn:not(.segment):not(.nav-btn):not(.btn-primary):hover { background: color-mix(in srgb, var(--side), var(--text) 14%); }
 .tools { display: flex; flex-wrap: wrap; gap: var(--s-sm); }
 .segments { display: flex; padding: var(--s-xs); border-radius: 26px; background: var(--side); } .tabs { background: var(--card); }
 .segment { background: transparent; } .segment[aria-pressed="true"] { background: var(--text); color: var(--on-accent); }
 .tabs .segment { flex: 1; padding: 0 var(--s-sm); } .segment[aria-selected="true"] { background: var(--accent); color: var(--on-accent); }
+/* Force internal DNS: under the network switch, at the end of the row of buttons. Its explanation closes a moment late, so the mouse can move into it. */
+.dns { position: relative; display: flex; align-items: center; gap: var(--s-md); min-height: 42px; padding: 0 var(--s-lg); border-radius: 21px; background: var(--side); font-weight: 600; }
+.why { min-height: 42px; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; font-weight: 500; text-decoration: underline; cursor: help; }
+.tip { visibility: hidden; transition: visibility 0s .3s; position: absolute; top: 100%; right: 0; width: min(340px, calc(100vw - 28px)); padding: var(--s-lg); border-radius: var(--r-md); background: var(--side); font-size: 14px; font-weight: 400; line-height: 1.45; } .tip p + p { margin-top: var(--s-sm); }
+.why:hover + .tip, .why:focus + .tip, .tip:hover { visibility: visible; transition-delay: 0s; }
+.place:not(.tall) .dns { order: 1; margin-left: auto; } .place.tall .tip { right: auto; left: 0; }
 /* Phones are tall: the heading moves beside them, so they get the full height. */
 .place.tall { flex-direction: row; } .place.tall .place-head { flex: 0 1 300px; flex-direction: column; flex-wrap: nowrap; } .place.tall .place-title { flex: none; }
 .place.tall .segments { flex-direction: column; } .place.tall .segment { text-align: left; }
@@ -182,9 +188,10 @@ input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(
   .rail-foot { margin: 0; } .host, #links { display: none; } .rail-links { display: flex; flex-wrap: wrap; } .rail-links .btn { width: auto; min-height: 44px; }
   .device-view { flex-direction: column; } .place, .place.tall { flex: none; flex-direction: column; padding: 18px 14px; } .place.tall .place-head { flex: none; } .place-title { flex: none; width: 100%; }
   .segments, .place.tall .segments { width: 100%; flex-direction: row; } .segment, .place.tall .segment { flex: 1; padding: 0 2px; text-align: center; font-size: 13px; }
+  .place:not(.tall) .dns { order: 0; margin-left: 0; } .place .tip, .place.tall .tip { left: 0; right: auto; }
   .device-face { flex: none; } .device-face:not(:fullscreen) { container-type: inline-size; width: 100%; padding-top: 88px; } .device-face:not(:fullscreen) .frame { width: min(100cqw, 78vh * var(--ar) + 36px); min-width: min(100cqw, 300px); }
   .details-panel { width: auto; }
   .job-banner .grow { display: none; } .job-banner strong { flex: 1; }
   .lock { justify-content: center; padding: 28px 16px; } .lock-robot { display: none; } .clock { font-size: 92px; }
 }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { :not(.tip) { transition: none !important; } }

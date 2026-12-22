@@ -673,6 +673,12 @@ def act_settings(r: Req) -> Action:
     return "job", args + (["--restart", "all"] if r.data.get("restart") else []), "Save settings"
 
 
+def act_dns(r: Req) -> Action:
+    if (dns := r.data.get("dns")) not in DNS_MODES:
+        raise ValueError("Pick which DNS servers devices use.")
+    return "quick", ["--dns", dns], f"Force internal DNS: {'on' if dns == 'network' else 'off'}"
+
+
 def act_address(r: Req) -> Action:
     ip, port = str(r.data.get("ip") or "").strip(), r.opt_int("port", 1024, 65535, "Port")
     try:
@@ -723,6 +729,7 @@ ACTIONS = {
     "remove": act_remove,
     "cleanup": lambda r: ("job", ["--cleanup", "--yes"], "Clean up leftovers"),
     "settings": act_settings,
+    "dns": act_dns,
     "uninstall": act_uninstall,
     "update-app": lambda r: ("job", ["--update-app"], "Update manager"),
     "update-sdk": act_update_sdk,
