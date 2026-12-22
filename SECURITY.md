@@ -62,6 +62,8 @@ How this project was built with regard to security, in statements you can check 
 
 ## Changes
 
+- 2026-12-22, links to this Mac's own page (next version): they used `localhost`, which can also mean the IPv6 address `::1`, where the manager doesn't listen and another account's program could. They now use `127.0.0.1`.
+- 2026-12-22, crash reports of ChromeOS (next version): each crash left about 300 MB in the Chromebook, which can hold parts of what was open, and could fill its disk. They are now deleted before each start of ChromeOS.
 - 2026-12-22, releases (next version): the release publishes the installer that was tested, instead of building a second one to compare it with, because GitHub has few Macs. It is tied to the tagged commit by a hash of the files that go into it. Those tests can now also run in virtual machines on the owner's Mac.
 - 2026-12-22, network profiles for Chromebooks (2026.12.22): Lima gave its VMs a second DNS server that answers from the Mac's settings. A Chromebook no longer uses it, and in Offline the network filter refuses its lookups too.
 - 2026-12-21, Chromebooks (2026.12.21-3): before they were added, a Lima VM was found to reach the Mac's localhost, the manager's page without a sign-in included. The network filter now runs inside Lima too, and a Chromebook doesn't run without it.

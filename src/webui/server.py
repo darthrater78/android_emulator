@@ -1161,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         lengths = self.headers.get_all("Content-Length") or []
         n = lengths[0].strip() if lengths else "0"
-        if self.headers.get("Transfer-Encoding") or len(lengths) > 1 or not (n.isascii() and n.isdigit()):
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1 or not (n.isascii() and n.isdigit()):
             self.close_connection = True
             self.send(400, {"error": "Bad request"})
             return False
@@ -1308,7 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- this Mac only, no sign-in
     def not_this_mac(self) -> None:
         self.plain_page("This Mac only", f"""<p>This page opens only in a browser on the Mac that runs the devices, at
-<code>https://localhost:{BIND_PORT}/local</code></p><p><a href="/">Go to the devices</a></p>""", 403)
+<code>https://127.0.0.1:{BIND_PORT}/local</code></p><p><a href="/">Go to the devices</a></p>""", 403)
 
     def local_route(self, route: Any) -> None:
         if not self.is_local():

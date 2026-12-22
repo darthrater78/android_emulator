@@ -2,6 +2,23 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [Unreleased]
+
+### Fixed
+- ChromeOS crashes less often while it starts. Its crash reports, about 300 MB each, no longer pile up on the Chromebook's disk.
+- The first start of a new Chromebook could still fail when its Linux wasn't quite ready. It now waits for it.
+- The first start of a Chromebook briefly wanted more than 7 GB of memory, to keep a translation of ChromeOS for later. With less, Linux broke that off, and it was of no use. ChromeOS is now translated as it runs, and starts as fast.
+- If macOS's virtualization crashes while a Chromebook starts, the page says so at once, not after 10 minutes.
+- If the Mac loses power while it restores a snapshot, the device goes back to how it was, or has all of the snapshot, the next time it is used.
+- A Chromebook that is Offline can start after an update of this app, without downloading anything again.
+- A stricter network profile now also counts for a Chromebook that is still starting, and you are told if its open connections couldn't be cut off.
+- An update of this app that fails while it installs its own parts leaves the version you have working, and no longer runs at the same time as another change.
+- An update of this app no longer tries to download a phone's Android on a Mac that only has Chromebooks.
+- Links to this Mac's own page use `127.0.0.1` instead of `localhost`, which another program on the Mac could answer.
+
+### Documentation
+- The README says [why Chromebooks here have no Android apps](README.md#why-a-chromebook-here-has-no-android-apps), and where to test them instead.
+
 ## [2026.12.22-2] - 2026-12-22
 
 ### Added

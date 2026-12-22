@@ -21,18 +21,31 @@ networkctl reload && networkctl reconfigure eth0 && sleep 2
 
 # ChromeOS only comes for Intel processors: Rosetta runs it, with Debian's Intel libraries.
 dpkg --add-architecture amd64
+# Without the service that keeps Rosetta's translations: for ChromeOS it takes over 7 GB of memory once, which a Chromebook doesn't
+# have. Linux then ends it halfway, and ChromeOS never opens again with what it leaves. Translating as it goes starts as fast.
+# Lima writes that service anew at each start, so a condition that is never met keeps it off.
+mkdir -p /etc/systemd/system/rosettad.service.d
+printf '[Unit]\nConditionPathExists=!/\n' > /etc/systemd/system/rosettad.service.d/aemu.conf
+systemctl daemon-reload
+systemctl stop rosettad 2>/dev/null || true
+rm -f /var/cache/rosettad/*.aotcache
 # At its first boot Debian updates its package lists too: waits for that instead of failing on its lock.
 cloud-init status --wait >/dev/null 2>&1 || true
-for try in $(seq 60); do
-  apt-get update -q >/dev/null 2>/var/tmp/apt.err && break
-  if [ "$try" = 60 ] || ! grep -q 'get lock' /var/tmp/apt.err; then cat /var/tmp/apt.err >&2; exit 1; fi
-  sleep 5
-done
 libs=(libc6 libstdc++6 libnss3 libasound2t64 libcups2t64 libdbus-1-3 libgbm1 libegl1 libgl1 libgl1-mesa-dri libxkbcommon0
   libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libxtst6 libxi6
   libatk1.0-0t64 libatk-bridge2.0-0t64 libpango-1.0-0 libcairo2 libudev1 libpulse0 libdrm2 libpci3 libffi8)
-apt-get -o DPkg::Lock::Timeout=600 install -yq --no-install-recommends tigervnc-standalone-server unattended-upgrades unzip x11-xserver-utils \
-  fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation "${libs[@]/%/:amd64}" >/dev/null
+packages=(tigervnc-standalone-server unattended-upgrades unzip x11-xserver-utils fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+  fonts-liberation "${libs[@]/%/:amd64}")
+have=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" 2>/dev/null | grep -cx installed || true)
+# Only if something is missing: a Chromebook that is Offline has to get through a new version of this script too.
+if [ "$have" -lt "${#packages[@]}" ]; then
+  for try in $(seq 60); do
+    apt-get update -q >/dev/null 2>/run/aemu-apt.err && break
+    if [ "$try" = 60 ] || ! grep -q 'get lock' /run/aemu-apt.err; then cat /run/aemu-apt.err >&2; exit 1; fi
+    sleep 5
+  done
+  apt-get -o DPkg::Lock::Timeout=600 install -yq --no-install-recommends "${packages[@]}" >/dev/null
+fi
 
 if [ ! -f /swapfile ]; then
   fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile
@@ -81,9 +94,13 @@ finish() {
 }
 trap finish TERM
 while kill -0 "$screen" 2>/dev/null; do
+  # Each crash leaves a report of 300 MB that nobody reads: a ChromeOS that keeps crashing would fill the disk.
+  rm -rf "$HOME/.config/chromium/Crash Reports"
   # Without sync and Google sign-in, ChromeOS opens straight to the desktop of its placeholder user.
+  # Its profiler interrupts each thread many times a second at first, which makes Rosetta fail more often. Without it, ChromeOS can still
+  # crash while it starts on a busy Mac: this loop then starts it again.
   /opt/chromeos/chrome-chromeos/chrome --ash-host-window-bounds=0+0-"$size" --user-data-dir="$HOME/chromeos" \
-    --use-system-clipboard --disable-sync --disable-gaia-services --no-first-run >/dev/null 2>&1 </dev/null &
+    --use-system-clipboard --disable-sync --disable-gaia-services --no-first-run --disable-stack-profiler >/dev/null 2>&1 </dev/null &
   browser=$!
   wait "$browser"
   sleep 2

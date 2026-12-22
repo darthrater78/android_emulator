@@ -25,7 +25,9 @@ trap 'rm -rf "$tmp"' EXIT
 echo "android-emu $VERSION for macOS: installing for $(id -un) in $BASE"
 
 # 1. A private, current Python (python-build-standalone), checked against its pinned SHA-256.
-if [ "$(cat "$BASE/python/.aemu-build" 2>/dev/null || true)" != "$PY_BUILD" ] || [ ! -x "$BASE/python/bin/python3" ]; then
+PY="$BASE/python/bin/python3"
+new_py=0
+if [ "$(cat "$BASE/python/.aemu-build" 2>/dev/null || true)" != "$PY_BUILD" ] || [ ! -x "$PY" ]; then
   echo "Downloading Python $PY_BUILD..."
   curl -fsSL --proto '=https' --tlsv1.2 --max-time 600 -o "$tmp/python.tar.gz" "$PY_URL" \
     || die "Couldn't download Python."
@@ -33,11 +35,10 @@ if [ "$(cat "$BASE/python/.aemu-build" 2>/dev/null || true)" != "$PY_BUILD" ] ||
   [ "$got" = "$PY_SHA256" ] || die "Python checksum mismatch (expected $PY_SHA256, got $got); nothing was installed."
   tar -xzf "$tmp/python.tar.gz" -C "$tmp"
   [ -x "$tmp/python/bin/python3" ] || die "Unexpected Python archive layout."
-  rm -rf "$BASE/python"
-  mv "$tmp/python" "$BASE/python"
-  printf '%s\n' "$PY_BUILD" > "$BASE/python/.aemu-build"
+  printf '%s\n' "$PY_BUILD" > "$tmp/python/.aemu-build"
+  PY="$tmp/python/bin/python3"
+  new_py=1
 fi
-PY="$BASE/python/bin/python3"
 
 # 2. The app files, unpacked by Python's tarfile with the 'data' filter (no links out, no odd modes).
 sed -n '/^__AEMU_PAYLOAD__$/,$p' "$0" | sed '1d' | "$PY" -I -c '
@@ -47,10 +48,40 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
     t.extractall(sys.argv[1], filter="data")
 ' "$tmp/app" || die "Couldn't unpack the app files."
 [ -f "$tmp/app/aemu.py" ] && [ -f "$tmp/app/server.py" ] || die "The installer is incomplete."
+
+# Hold the install-wide lock on fd 9 before replacing anything, and hand it to `aemu --install` across exec.
+mkdir -p "$BASE/state"
+exec 9>>"$BASE/state/lock"
+"$PY" -I -c '
+import errno, fcntl, sys, time
+end, told = time.monotonic() + 3600, False
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError as e:
+        if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            raise
+        if not told:
+            print("Waiting for another change to finish...", flush=True)
+            told = True
+        if time.monotonic() >= end:
+            sys.exit("Error: another change is still running after an hour; nothing was replaced.")
+        time.sleep(1)
+'
+
 # 3. The manager's one dependency, exact wheels only. Before anything is replaced: without it, the version you have stays.
 echo "Installing the web manager's dependency (cryptography)..."
 "$PY" -I -m pip install --quiet --disable-pip-version-check --no-input --require-hashes --only-binary=:all: \
   --no-deps -r "$tmp/app/requirements.txt" || die "Couldn't install cryptography (needs access to pypi.org)."
+
+if [ "$new_py" = 1 ]; then
+  rm -rf "$BASE/python.old"
+  [ ! -d "$BASE/python" ] || mv "$BASE/python" "$BASE/python.old"
+  mv "$tmp/python" "$BASE/python" || { [ ! -d "$BASE/python.old" ] || mv "$BASE/python.old" "$BASE/python"; die "Couldn't replace Python."; }
+  rm -rf "$BASE/python.old"
+  PY="$BASE/python/bin/python3"
+fi
 
 rm -rf "$BASE/app.old"
 # Keeps the video helper, so the page works even if it can't be downloaded again now (its checksum is checked below).
@@ -64,11 +95,12 @@ mkdir -p "$BASE/bin"
 {
   printf '#!/bin/sh\n# android-emu for macOS: runs the backend with the private Python.\n'
   printf 'exec "%s" -I "%s" "$@"\n' "$PY" "$BASE/app/aemu.py"
-} > "$BASE/bin/aemu"
-chmod 700 "$BASE/bin/aemu"
+} > "$tmp/aemu"
+chmod 700 "$tmp/aemu"
+mv "$tmp/aemu" "$BASE/bin/aemu"
 rm -rf "$tmp"   # the exec below replaces this shell, so the EXIT trap never runs
 # shellcheck disable=SC2093  # exec on purpose: the Python install takes over this process
-exec "$BASE/bin/aemu" --install "$@"
+AEMU_LOCK_FD=9 exec "$BASE/bin/aemu" --install "$@"
 exit 0
 # shellcheck disable=SC2317  # not a command: the payload marker (bash never reads past exit)
 __AEMU_PAYLOAD__
