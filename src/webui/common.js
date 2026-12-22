@@ -192,6 +192,8 @@ async function doAction(body) {
     else if (body.action === "rotate") { /* the picture shows it */ }
     else if (body.action === "profile") toast(`${body.name} now uses the ${body.profile} network profile.`);
     else if (body.action === "dns") toast(`Force internal DNS is ${body.dns === "network" ? "on" : "off"}. Devices use it from their next start.`);
+    else if (body.action === "login") toast(`This page ${body.on ? "is there whenever you log in to this Mac" : "no longer starts by itself. It keeps running for now"}.`);
+    else if (body.action === "shortcut") toast(body.on ? "The shortcut is on the Desktop." : "The shortcut is gone from the Desktop.");
     else if (body.action === "display") toast(`Display updated on ${body.name}.`);
     else toast(`${body.action} ${body.name}: done`);
   } catch (e) {
@@ -346,6 +348,11 @@ function releaseNotes(markdown) {
   return out;
 }
 
+const updateAppDialog = (latest) => dialog("Update this app", [
+  el("p", {}, `Downloads v${latest} from GitHub, checks it against the release's SHA-256 list, and installs it on the Mac.`),
+  el("p", { class: "hint" }, "This page reconnects in a moment. Running devices keep running."),
+], "Update this app", () => doAction({ action: "update-app" }));
+
 function updateAppCard(app) {
   const link = safeGithubUrl(app.url), repo = safeGithubUrl((S?.manager || {}).repo);
   const status = app.available
@@ -353,10 +360,7 @@ function updateAppCard(app) {
     : app.error
       ? el("span", { class: "small muted" }, `v${app.current} · ${app.error}`)
       : el("span", { class: "mono small st-active" }, `v${app.current} · up to date`);
-  const apply = btn("Update this app…", () => dialog("Update this app", [
-    el("p", {}, `Downloads v${app.latest} from GitHub, checks it against the release's SHA-256 list, and installs it on the Mac.`),
-    el("p", { class: "hint" }, "This page reconnects in a moment. Running devices keep running."),
-  ], "Update this app", () => doAction({ action: "update-app" })), "btn");
+  const apply = btn("Update this app…", () => updateAppDialog(app.latest), "btn");
   apply.disabled = !app.available || busy();
   return el("div", { class: "update-card" },
     el("div", { class: "update-head" }, el("strong", {}, "Android emulator manager"), apply),
@@ -442,7 +446,10 @@ function settingsFields() {
     el("div", { class: "field" },
       el("label", { class: "check" }, el("input", { type: "checkbox", name: "dns", value: "network", checked: S?.settings?.dns === "network", "aria-describedby": "dns-hint" }), "Force internal DNS"),
       el("p", { class: "hint", id: "dns-hint" }, DNS_WHY)),
+    el("div", { class: "field" },
+      el("label", { class: "check" }, el("input", { type: "checkbox", name: "notify", value: "on", checked: S?.settings?.notify !== "off" }), "Tell this Mac about new versions"),
+      el("p", { class: "hint" }, "One notification for each new version of this app. macOS shows it as coming from Script Editor. Updates never install by themselves.")),
     el("label", { class: "check" }, el("input", { type: "checkbox", name: "restart", value: "1" }), "Restart all devices now to apply it (otherwise at their next start)"),
   ];
 }
-const saveSettings = (f) => doAction({ action: "settings", tz: f.get("tz"), windows: f.get("windows"), dns: f.get("dns") || "mac", restart: f.get("restart") === "1" });
+const saveSettings = (f) => doAction({ action: "settings", tz: f.get("tz"), windows: f.get("windows"), dns: f.get("dns") || "mac", notify: f.get("notify") || "off", restart: f.get("restart") === "1" });

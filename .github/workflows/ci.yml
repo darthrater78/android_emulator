@@ -23,10 +23,12 @@ jobs:
     permissions:
       actions: read
       contents: read
+    env:   # whether the owner's Mac runs this: never for Dependabot or a fork
+      OWN_MAC: ${{ vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref || github.ref_name, 'dependabot/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     outputs:
       code: ${{ steps.diff.outputs.code }}
       artifact: ${{ steps.diff.outputs.artifact }}
-      own_mac: ${{ vars.MAC_CI == 'own' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref || github.ref_name, 'dependabot/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      own_mac: ${{ env.OWN_MAC }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,19 +38,21 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAC_CI: ${{ env.OWN_MAC == 'true' && 'own' || '' }}   # else no job here can have macOS 27
         run: bash tools/ci-changes.sh "$BASE" >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
     # Also when "changes" failed: a skipped check counts as passed on a pull request.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-macos-15-{0}', github.run_id) || 'macos-15' }}   # Apple silicon: the installer holds a small compiled library
+    runs-on: ${{ needs.changes.result != 'success' && 'ubuntu-latest' || needs.changes.outputs.own_mac == 'true' && format('aemu-macos-26-{0}', github.run_id) || 'macos-26' }}   # Apple silicon: the installer holds a small compiled library
     timeout-minutes: 15
     steps:
-      - name: Stop if "changes" failed
+      - name: Stop if "changes" failed   # on Linux then: no Mac for that
         env:
+          RESULT: ${{ needs.changes.result }}
           ARTIFACT: ${{ needs.changes.outputs.artifact }}
-        run: test -n "$ARTIFACT"
+        run: test "$RESULT" = success && test -n "$ARTIFACT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,7 +87,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-26]
+        # GitHub has no Mac with only macOS 27, so that one runs in the owner's VMs or not at all.
+        include: ${{ fromJSON(needs.changes.outputs.own_mac == 'true' && '[{"os":"macos-27"}]' || '[]') }}
     runs-on: ${{ needs.changes.outputs.own_mac == 'true' && format('aemu-{0}-{1}', matrix.os, github.run_id) || matrix.os }}
     timeout-minutes: 15
     permissions:

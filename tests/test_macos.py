@@ -1,14 +1,19 @@
 """The macOS backend without a Mac's services: state files, package choice, updates, snapshots, the network filter."""
 from __future__ import annotations
 
+import argparse
+import http.server
 import importlib.util
 import json
 import os
 import plistlib
+import shlex
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -19,7 +24,8 @@ MAC = sys.platform == "darwin"
 
 
 def load(base: Path) -> Any:
-    with mock.patch.dict(os.environ, {"AEMU_BASE": str(base), "AEMU_LOGS": str(base / "logs"), "AEMU_AGENTS": str(base / "la")}):
+    with mock.patch.dict(os.environ, {"AEMU_BASE": str(base), "AEMU_LOGS": str(base / "logs"), "AEMU_AGENTS": str(base / "la"), "AEMU_APPLICATIONS": str(base / "Applications"),
+                                      "AEMU_DESKTOP": str(base / "Desktop")}):
         spec = importlib.util.spec_from_file_location("aemu", ROOT / "src/macos/aemu.py")
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
@@ -286,7 +292,7 @@ class Backend(unittest.TestCase):
 
     def test_chromebook_refuses_what_only_android_has(self) -> None:
         self.chromebook()
-        for args in (["--snapshot", "book"], ["--clone", "book"], ["--upgrade", "book"], ["--rotate", "book"]):
+        for args in (["--upgrade", "book"], ["--rotate", "book"], ["--keyboard-on", "book"]):
             with self.assertRaisesRegex(self.m.Fail, "is a Chromebook"):
                 self.m.dispatch(self.m.parser().parse_args(args))
         with self.assertRaisesRegex(self.m.Fail, "only change with a reset"):
@@ -442,6 +448,8 @@ class Backend(unittest.TestCase):
 
     @unittest.skipUnless(MAC, "the installer checks for a Mac")
     def test_installing_over_it_leaves_the_sdk_alone(self) -> None:
+        self.m.APP.mkdir(parents=True, exist_ok=True)
+        (self.m.APP / "app.icns").touch()
         with mock.patch.object(self.m, "pick_image", return_value=f"37.2/{self.m.PLAYSTORE}"):
             code, sdk, licenses = self.install()   # nothing there yet
             self.assertEqual((code, sdk.call_count, licenses.call_count), (0, 1, 1))
@@ -644,6 +652,278 @@ class Backend(unittest.TestCase):
         self.assertEqual([d["slot"] for d in self.m.devices()], [1, 2])
         with self.assertRaises(self.m.Fail):
             self.m.cmd_restore("phone-1", "../x")
+        data.write_text("four", encoding="utf-8")              # a restore that fails changes nothing
+        with mock.patch.object(self.m, "save_devices", side_effect=OSError(28, "No space left on device")), self.assertRaises(OSError):
+            self.m.cmd_restore("phone-1", "s")
+        self.assertEqual((data.read_text(encoding="utf-8"), list(self.m.avd_home("phone-1").glob("restore.*"))), ("four", []))
+        with mock.patch.object(self.m, "write_json", side_effect=OSError(28, "No space left on device")), self.assertRaises(OSError):
+            self.m.cmd_snapshot("phone-1", "half")
+        self.assertFalse((self.m.SNAPSHOTS / "phone-1/half").exists())   # nor does a snapshot leave half of one
+
+    def renamable(self) -> Path:
+        (self.m.SDK / self.m.image_rel(self.m.image_of(self.dev))).mkdir(parents=True)
+        (self.m.SDK / self.m.image_rel(self.m.image_of(self.dev)) / "system.img").touch()
+        self.m.save_devices([{**self.dev, "profile": "outside", "autostart": True}])
+        self.m.prepare_avd(self.dev)
+        avd = self.m.avd_dir("phone-1")
+        (avd / "data").write_text("one", encoding="utf-8")
+        (avd / "hardware-qemu.ini").write_text("old paths", encoding="utf-8")
+        self.m.LOGS.mkdir(parents=True, exist_ok=True)
+        (self.m.LOGS / "phone-1.log").write_text("log", encoding="utf-8")
+        self.m.cmd_snapshot("phone-1", "s")
+        self.m.device_plist("phone-1").parent.mkdir(parents=True, exist_ok=True)
+        self.m.device_plist("phone-1").touch()
+        return avd
+
+    def test_rename_takes_everything_along(self) -> None:
+        self.renamable()
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "start") as start:
+            self.m.cmd_rename("phone-1", "work")
+        self.assertEqual(start.call_args.args[0]["name"], "work")
+        d = self.m.find_device("work")
+        self.assertEqual((d["profile"], d["autostart"], d["slot"], len(self.m.devices())), ("outside", True, 1, 1))
+        avd = self.m.avd_dir("work")
+        self.assertEqual(((avd / "data").read_text(encoding="utf-8"), (self.m.LOGS / "work.log").read_text(encoding="utf-8")), ("one", "log"))
+        cfg = self.m.read_ini(avd / "config.ini")
+        self.assertEqual((cfg["AvdId"], cfg["avd.ini.displayname"]), ("work", "work"))
+        self.assertEqual(self.m.read_ini(self.m.avd_home("work") / "work.ini")["path"], str(avd))
+        self.assertFalse((avd / "hardware-qemu.ini").exists())
+        self.assertEqual([p for p in self.base.rglob("*phone-1*")], [])   # nothing keeps the old name
+        self.assertEqual(self.m.leftovers_json(), [])                      # and Clean up doesn't offer its data
+        (avd / "data").write_text("two", encoding="utf-8")
+        self.m.cmd_restore("work", "s")                                    # a snapshot from before the rename
+        self.m.prepare_avd(d)                                              # as every start does
+        self.assertEqual(((avd / "data").read_text(encoding="utf-8"), self.m.read_ini(avd / "config.ini")["AvdId"]), ("one", "work"))
+
+    def test_rename_all_or_nothing(self) -> None:
+        avd = self.renamable()
+        for bad in (None, "", "phone-1", "../x", "Work", "a" * 32):
+            with self.assertRaises(self.m.Fail):
+                self.m.cmd_rename("phone-1", bad)
+        for left in (self.m.DEVICES / "old", self.m.SNAPSHOTS / "older"):   # data of a removed device isn't mixed in
+            left.mkdir(parents=True)
+            with self.assertRaisesRegex(self.m.Fail, "earlier old"):
+                self.m.cmd_rename("phone-1", left.name)
+        with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "start") as start, \
+                mock.patch.object(self.m, "save_devices", side_effect=OSError(28, "No space left on device")), self.assertRaisesRegex(self.m.Fail, "No space"):
+            self.m.cmd_rename("phone-1", "work")
+        self.assertEqual(start.call_args.args[0]["name"], "phone-1")
+        self.assertEqual(((avd / "data").read_text(encoding="utf-8"), len(self.m.snapshots("phone-1"))), ("one", 1))
+        self.assertTrue((self.m.LOGS / "phone-1.log").exists())
+        self.assertEqual([p for p in self.base.rglob("*work*")], [])
+
+    def test_chromebook_snapshots_and_clone(self) -> None:
+        d = self.chromebook(extensions={"a" * 32: "https://x.example/"})
+        vm = self.m.VMS / "cb1"
+        with self.assertRaisesRegex(self.m.Fail, "start it once"):
+            self.m.cmd_snapshot("book", "s")
+        for part in ("disk", "vz-efi", "ssh.known_hosts"):
+            (vm / part).write_text("one", encoding="utf-8")
+        self.m.note_vm_info(d, build="7", version="1.2.3")
+        (vm / "ha.sock.txt").write_text("of this run only", encoding="utf-8")
+        self.m.cmd_snapshot("book", "s")
+        self.assertEqual({p.name for p in (self.m.SNAPSHOTS / "book/s/vm").iterdir()}, set(self.m.VM_STATE))
+        self.assertEqual([(s["name"], s["android"]) for s in self.m.device_json(d)["snapshots"]], [("s", "ChromeOS 1.2.3")])
+        # everything is different afterwards, as after a reset
+        for part in ("disk", "ssh.known_hosts"):
+            (vm / part).write_text("two", encoding="utf-8")
+        (vm / "aemu.json").unlink()
+        devs = self.m.devices()
+        devs[1].update(size=40, extensions={})
+        self.m.save_devices(devs)
+        with mock.patch.object(self.m, "ensure_image") as image:
+            self.m.cmd_restore("book", "s")
+            image.assert_not_called()
+        back = self.m.find_device("book")
+        self.assertEqual([(vm / part).read_text(encoding="utf-8") for part in ("disk", "vz-efi", "ssh.known_hosts")], ["one"] * 3)
+        self.assertEqual((back["size"], back["extensions"], self.m.vm_info(back)["version"]), (20, {"a" * 32: "https://x.example/"}, "1.2.3"))
+        self.assertEqual(list(vm.glob("restore.*")), [])
+        (vm / "disk").write_text("three", encoding="utf-8")
+        (vm / "vz-efi").unlink()                               # a restore that fails changes nothing, whenever it fails
+        now, real = {p.name: p.read_bytes() for p in vm.iterdir()}, os.replace
+        for good in (0, 1, 2, 3, 4, 5, 6, 99):                 # 7 moves; the last time, only saving the list fails
+            left = [good]
+
+            def replace(a: Any, b: Any) -> None:
+                if "restore." in f"{a}{b}" and ".copy-" not in str(a):
+                    left[0] -= 1
+                    if left[0] == -1:
+                        raise OSError(5, "Input/output error")
+                real(a, b)
+            with mock.patch.object(self.m.os, "replace", replace), mock.patch.object(self.m, "save_devices", side_effect=OSError(28, "No space")), self.assertRaises(OSError):
+                self.m.cmd_restore("book", "s")
+            self.assertEqual({p.name: p.read_bytes() for p in vm.iterdir()}, now, good)
+        self.m.cmd_restore("book", "s")
+        self.assertEqual(self.m.images_in_use(), {f"34/{self.m.PLAYSTORE}"})   # Clean up isn't confused by it
+        with mock.patch.object(self.m, "limactl", side_effect=lambda a, **k: (self.m.VMS / a[2]).mkdir() or mock.Mock(returncode=0)) as lima, mock.patch.object(self.m, "start") as start:
+            self.m.cmd_clone("book", "twin")
+        self.assertEqual(lima.call_args.args[0], ["clone", "cb1", "cb2"])
+        twin = self.m.find_device("twin")
+        self.assertEqual((twin["vm"], twin["slot"], twin["autostart"], twin["extensions"], self.m.vm_info(twin)["build"]), ("cb2", 3, False, {"a" * 32: "https://x.example/"}, "7"))
+        self.assertEqual(start.call_args.args[0]["name"], "twin")
+        with mock.patch.object(self.m, "limactl", return_value=mock.Mock(returncode=1, stderr="no space")), self.assertRaisesRegex(self.m.Fail, "no space"):
+            self.m.cmd_clone("book", "third")
+        self.assertEqual([x["name"] for x in self.m.devices()], ["phone-1", "book", "twin"])
+        self.m.cmd_remove("book", True)
+        self.assertFalse((self.m.SNAPSHOTS / "book").exists() or vm.exists())
+
+    def test_starting_at_login_is_a_choice(self) -> None:
+        self.m.AGENTS.mkdir(parents=True)
+        for name in ("manager", "adb"):
+            (self.m.AGENTS / f"{self.m.LABEL}.{name}.plist").write_text(name, encoding="utf-8")
+        where = lambda: {p.parent.name for p in self.base.rglob("*.plist")}   # noqa: E731
+        self.assertTrue(self.m.status_json()["webui"]["login"])
+        with mock.patch.object(self.m, "agent_unload") as stop:
+            self.m.cmd_login(False)
+            stop.assert_not_called()                                         # what runs keeps running
+        self.assertEqual(where(), {self.m.DEVICE_AGENTS.name})                 # macOS looks only in LaunchAgents
+        self.assertEqual((self.m.status_json()["webui"]["login"], self.m.status_json()["webui"]["installed"]), (False, True))
+        with mock.patch.object(self.m, "agent_load") as load, mock.patch.object(self.m, "agent_unload"):
+            self.m.load_manager(self.m.settings())                             # an update or a restart doesn't turn it on again
+        self.assertEqual({c.args[0].parent for c in load.call_args_list}, {self.m.DEVICE_AGENTS})
+        self.assertEqual(where(), {self.m.DEVICE_AGENTS.name})
+        with mock.patch.object(self.m, "agent_load") as load, mock.patch.object(self.m, "agent_state", return_value={"loaded": False, "pid": None}), \
+                mock.patch.object(self.m, "agent_unload"), mock.patch.object(self.m, "has_image", return_value=True):
+            self.m.NETFILTER.parent.mkdir(parents=True, exist_ok=True)
+            self.m.NETFILTER.touch()
+            self.m.start(self.dev)                                             # a device that starts with the Mac needs adb
+            self.assertEqual([c.args[1].rsplit(".", 1)[-1] for c in load.call_args_list], ["adb", "phone-1"])
+        (self.m.DEVICE_AGENTS / f"{self.m.LABEL}.device.phone-1.plist").unlink()
+        self.m.write_json(self.m.SETTINGS_FILE, {**self.m.settings(), "login": "on"})
+        self.m.status_json()                                                   # only looks: the page asks all the time
+        self.assertEqual(where(), {self.m.DEVICE_AGENTS.name})
+        self.m.cmd_login(True)
+        self.assertEqual((where(), len(list(self.m.AGENTS.glob("*.plist")))), ({self.m.AGENTS.name}, 2))
+
+    def test_the_app_and_its_shortcut(self) -> None:
+        (self.base / "Desktop").mkdir()
+        self.m.APP.mkdir(parents=True)
+        (self.m.APP / "app.icns").write_bytes(b"icns")
+        app, link = self.base / "Applications" / self.m.APP_NAME, self.base / "Desktop" / self.m.APP_NAME
+        self.m.cmd_shortcut(True)
+        self.m.cmd_shortcut(True)
+        self.assertEqual((link.resolve(), self.m.status_json()["webui"]["shortcut"]), (app.resolve(), True))
+        script = app / "Contents/MacOS/open"
+        self.assertTrue(os.access(script, os.X_OK))
+        self.assertEqual(shlex.split(script.read_text(encoding="utf-8").splitlines()[1]), ["exec", str(self.m.BIN), "--open"])
+        self.m.make_app()                                      # an update keeps the shortcut
+        self.assertTrue(link.exists())
+        self.m.cmd_shortcut(False)
+        self.assertEqual((link.is_symlink(), app.exists()), (False, True))
+        link.mkdir()                                           # someone else's
+        with self.assertRaisesRegex(self.m.Fail, "something else"):
+            self.m.cmd_shortcut(True)
+        self.m.remove_app()
+        self.assertEqual((link.exists(), app.exists()), (True, False))
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.other"}))
+        self.m.remove_app()
+        self.assertTrue(app.exists())
+        with self.assertRaisesRegex(self.m.Fail, "something else"):
+            self.m.make_app()
+        self.m.shutil.rmtree(app)
+        theirs = self.base / "theirs.app"                      # a link to an app that only says it is ours
+        (theirs / "Contents").mkdir(parents=True)
+        (theirs / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": f"{self.m.LABEL}.app"}))
+        app.symlink_to(theirs)
+        self.assertFalse(self.m.our_app(app))
+        with self.assertRaisesRegex(self.m.Fail, "something else"):
+            self.m.make_app()
+
+    def test_only_our_own_manager_counts(self) -> None:
+        def serve(name: str, answer: bytes = b"ok") -> int:
+            """A server with a certificate of its own, as the manager makes one."""
+            crt, key = self.base / f"{name}.crt", self.base / f"{name}.key"
+            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=android-emu", "-keyout", str(key), "-out", str(crt)],
+                           check=True, capture_output=True)
+
+            class Page(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:   # noqa: N802
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(answer)
+
+                def log_message(self, *_: Any) -> None:
+                    pass
+            server = http.server.HTTPServer(("127.0.0.1", 0), Page)
+            server.handle_error = lambda *_: None              # type: ignore[method-assign]   # the client hangs up on a stranger
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(crt, key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return int(server.server_address[1])
+        self.base.mkdir(parents=True, exist_ok=True)
+        self.m.TLS.mkdir(parents=True, exist_ok=True)
+        ours, stranger = serve("ours"), serve("stranger")
+        self.assertFalse(self.m.manager_answers(ours))         # no certificate of ours yet
+        (self.m.TLS / "web-ui.crt").write_bytes((self.base / "ours.crt").read_bytes())
+        self.assertTrue(self.m.manager_answers(ours))
+        self.assertFalse(self.m.manager_answers(stranger))     # it says ok too, but it took the port
+        (self.m.TLS / "web-ui.crt").write_bytes((self.base / "stranger.crt").read_bytes())
+        self.assertFalse(self.m.manager_answers(1))
+
+    def test_an_install_waits_for_its_turn(self) -> None:
+        held = self.m.Lock().__enter__()
+        with self.assertRaisesRegex(self.m.Fail, "Another change"):
+            self.m.Lock().__enter__()
+        threading.Timer(0.3, held.__exit__).start()
+        with self.m.Lock(wait=20):
+            self.assertTrue(self.m.is_busy())
+
+    def test_a_new_name_is_free_and_not_one_of_ours(self) -> None:
+        self.chromebook()
+        (self.m.SNAPSHOTS / "old").mkdir(parents=True)         # of a Chromebook removed without its data
+        (self.m.SNAPSHOTS / "chromebook-1").mkdir()
+        for name in ("old", "book", "all", "manager", "adb", "autostart", "update", "No", ""):
+            for ask in (lambda n: self.m.cmd_rename("book", n), lambda n: self.m.checked_new_name(n, self.m.devices())):
+                with self.assertRaises(self.m.Fail, msg=name):
+                    ask(name)
+        with self.assertRaisesRegex(self.m.Fail, "earlier old"):
+            self.m.cmd_clone("book", "old")
+        with self.assertRaisesRegex(self.m.Fail, "earlier old"):
+            self.m.cmd_add("chromebook", argparse.Namespace(android=None, name="old", memory=None))
+        self.assertEqual(self.m.new_device_name("chromebook", None, self.m.devices()), "chromebook-2")
+
+    def test_opening_starts_the_manager_only_if_needed(self) -> None:
+        for answers, starts in (([True], 0), ([False, False, True], 1)):
+            with mock.patch.object(self.m, "manager_answers", side_effect=answers), mock.patch.object(self.m, "load_manager") as load, \
+                    mock.patch.object(self.m, "run") as run, mock.patch.object(self.m.time, "sleep"):
+                self.m.cmd_open()
+            self.assertEqual((load.call_count, run.call_args.args[0]), (starts, ["/usr/bin/open", "https://localhost:8443/local"]))
+        with mock.patch.object(self.m, "manager_answers", return_value=False), mock.patch.object(self.m, "load_manager", side_effect=self.m.Fail("no")), \
+                mock.patch.object(self.m, "run") as run, self.assertRaises(self.m.Fail):
+            self.m.cmd_open()
+        self.assertIn("display alert", " ".join(run.call_args.args[0]))   # the app has no window to show it in
+
+    def test_a_new_version_is_told_once(self) -> None:
+        with mock.patch.object(self.m, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
+            self.m.cmd_tell_update("2027.01.05")
+            self.m.cmd_tell_update("2027.01.05")
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("2027.01.05", run.call_args.args[0][-1])   # as an argument, never as part of the script
+            self.m.cmd_settings(None, None, None, False, "off")
+            self.m.cmd_tell_update("2027.01.06")
+            self.assertEqual(run.call_count, 1)
+            self.m.cmd_settings(None, None, None, False, "on")
+            self.m.cmd_tell_update("2027.01.06")
+            self.assertEqual(run.call_count, 2)
+            for bad in ('1" & (do shell script "id")', "2027.01.05\n", ""):
+                with self.assertRaises(self.m.Fail):
+                    self.m.cmd_tell_update(bad)
+        with mock.patch.object(self.m, "run", return_value=mock.Mock(returncode=1, stderr="no")), self.assertRaises(self.m.Fail):
+            self.m.cmd_tell_update("2027.01.07")
+        self.assertEqual(self.m.read_json(self.m.TOLD_FILE, {})["version"], "2027.01.06")   # tried again at the next check
+
+    def test_rename_a_chromebook(self) -> None:
+        self.chromebook(extensions={"a" * 32: "https://x.example/"})
+        self.m.cmd_rename("book", "school")
+        d = self.m.find_device("school")
+        self.assertEqual((d["vm"], d["extensions"]), ("cb1", {"a" * 32: "https://x.example/"}))
+        self.assertIn("screen-school.sock", self.m.vm_config(d, ["10.0.0.53"])["portForwards"][0]["hostSocket"])
+        self.assertTrue((self.m.VMS / "cb1/lima.yaml").exists())
 
 
 PROBE = """
@@ -657,6 +937,11 @@ for ip, port, kind in json.loads(sys.argv[1]):
         out[f"{ip}:{port}/{kind}"] = True
     except OSError as e:
         out[f"{ip}:{port}/{kind}"] = e.errno != errno.ENETUNREACH
+for what, ask in (("name", lambda: socket.getaddrinfo("localhost", 80)), ("reverse", lambda: socket.getnameinfo(("127.0.0.1", 80), socket.NI_NAMEREQD))):
+    try:
+        out[what] = bool(ask())
+    except socket.gaierror:
+        out[what] = False
 print(json.dumps(out))
 """
 
@@ -669,8 +954,9 @@ class NetFilter(unittest.TestCase):
              ("127.0.0.1", 9444, "udp"), ("192.0.2.1", 443, "udp"), ("::ffff:10.0.0.5", 22, "tcp"), ("fd00::1", 80, "tcp")]
     PUBLIC = {"172.32.1.1:443/tcp", "192.0.2.1:443/tcp"}
     LOCAL = {"127.0.0.1:9/udp", "127.0.0.1:9444/udp"}   # but never the manager's port, 9443 here
-    ALLOWED = {1: PUBLIC | LOCAL | {"192.168.9.9:53/udp", "192.0.2.1:8080/tcp", "192.0.2.1:443/udp"},
-               2: PUBLIC | LOCAL | {"192.168.9.9:53/udp"}, 3: LOCAL}
+    NAMES = {"name", "reverse"}   # lookups through macOS, both ways, of a name every Mac knows itself
+    ALLOWED = {1: PUBLIC | LOCAL | NAMES | {"192.168.9.9:53/udp", "192.0.2.1:8080/tcp", "192.0.2.1:443/udp"},
+               2: PUBLIC | LOCAL | NAMES | {"192.168.9.9:53/udp"}, 3: LOCAL}
 
     def skipTest(self, reason: str) -> None:   # noqa: N802  (unittest's own name)
         if os.environ.get("AEMU_REQUIRE_FILTER_TEST"):
@@ -693,7 +979,7 @@ class NetFilter(unittest.TestCase):
                 env = {"DYLD_INSERT_LIBRARIES": str(ROOT / "build/netfilter.dylib"), "AEMU_PROFILE_FILE": f"{t}/p", "AEMU_PORT_FILE": f"{t}/port", "AEMU_ALLOW_DNS": "192.168.9.9"}
                 got = json.loads(subprocess.run([str(python), "-I", "-c", PROBE, json.dumps(self.CASES)], env=env, capture_output=True, text=True, check=True).stdout)
                 if allowed is None:   # Home LAN: everything but the manager's port on this Mac
-                    self.assertEqual({k for k, ok in got.items() if not ok} & {k for k in got if ":9443/" in k or k in self.LOCAL}, {k for k in got if ":9443/" in k})
+                    self.assertEqual({k for k, ok in got.items() if not ok} & {k for k in got if ":9443/" in k or k in self.LOCAL | self.NAMES}, {k for k in got if ":9443/" in k})
                     continue
                 self.assertEqual({k for k, ok in got.items() if ok}, allowed, f"profile {number}")
 

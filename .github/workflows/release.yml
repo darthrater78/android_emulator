@@ -58,6 +58,7 @@ jobs:
         id: ci
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAC_CI: ${{ vars.MAC_CI }}
         run: |
           set -euo pipefail
           bash tools/ci-changes.sh > found

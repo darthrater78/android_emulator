@@ -4,7 +4,7 @@ How this project was built with regard to security, in statements you can check 
 
 ## Design
 
-- **No admin rights:** everything lives in `~/Library/Application Support/android-emu` and `~/Library/Logs/android-emu` (mode 700). The manager and a private adb server run as the user's own LaunchAgents; devices run as LaunchAgents that start only when asked. Anything already running as this user can reach all of it.
+- **No admin rights:** everything lives in `~/Library/Application Support/android-emu` and `~/Library/Logs/android-emu` (mode 700). The manager and a private adb server run as the user's own LaunchAgents; devices run as LaunchAgents that start only when asked. The app to double-click, in the user's own Applications folder, is a small script that starts the manager and opens its page. Anything already running as this user can reach all of it.
 - **What's exposed on the network:** the web manager only: HTTPS, TLS 1.2+, on `127.0.0.1` and, if you choose one, one network address.
 - **The page without a sign-in (`/local`):**
   - It answers only connections that arrive on `127.0.0.1` from `127.0.0.1`, addressed to `localhost` or `127.0.0.1` with the manager's port, so not from the network and not through another website's name (DNS rebinding). Its changes need the same origin and header checks as the rest.
@@ -18,7 +18,7 @@ How this project was built with regard to security, in statements you can check 
   - The network profiles work as for Android. Lima's own DNS server, which would answer past them from the Mac's settings, isn't used by the VM and is refused in Offline.
   - ChromeOS runs as a user without a password, `sudo` or capabilities, on a read-only system. Chrome's own sandbox separates its processes with namespaces, but its second layer (seccomp) doesn't work under Rosetta, so a hostile website has one wall less inside the VM than on a real Chromebook.
   - Extension IDs and update URLs are checked against an allow-list before they reach the VM.
-- **Break-glass access** needs the macOS account that installed this. `--break-glass` makes a random 256-bit link, of which only the SHA-256 hash is stored; it works once, within 15 minutes, on `127.0.0.1` only, and only the newest one counts. It reaches the browser through a mode-600 file, not a command line that other accounts could read. It can reset the sign-in but isn't one.
+- **Break-glass access** needs the macOS account that installed this. `--break-glass` makes a random 256-bit link, of which only the SHA-256 hash is stored; it works once, within 15 minutes, on `127.0.0.1` only, and only the newest one counts. It reaches the browser through a mode-600 file, not a command line that other accounts could read. It can reset the sign-in but isn't one. Before it opens, and before the app to double-click opens the page, the server on the port must show the manager's own certificate: while the manager is off, another account's program could be listening there.
 - **adb:** the private adb server listens only on a Unix socket inside the app folder (`run/adb.sock`). Emulator consoles use ports 5600+ on localhost, outside the range Android Studio's adb scans.
 - **Sign-in:**
   - The password is stored only as a **scrypt** hash (n=2^15, r=8, p=1).

@@ -18,10 +18,16 @@ hash_of() {
 # Runs from forks don't count: anyone can start one. The run's own commit must have these files too, this script and ci.yml
 # among them: a branch with another ci.yml could give anything this name.
 tested_run() {
-  local id ended path sha passed oses want
+  local id ended path sha passed oses own want
   # Which jobs a full run has is up to ci.yml: "build", and "install" on each of these.
   oses="$(sed -nE 's/^ +os: \[(.*)\]$/\1/p' .github/workflows/ci.yml)"
   [ -n "$oses" ] || { echo "ci-changes: no macOS versions found in ci.yml" >&2; return 1; }
+  # With MAC_CI=own, also on the ones only the owner's VMs have.
+  if [ "${MAC_CI:-}" = own ]; then
+    own="$(grep -E '^ +include:' .github/workflows/ci.yml | grep -oE '"os": *"[^"]+"' | sed -E 's/.*"([^"]+)"$/\1/' | paste -sd, -)"
+    [ -n "$own" ] || { echo "ci-changes: ci.yml names no macOS version for the owner's VMs" >&2; return 1; }
+    oses+=",$own"
+  fi
   want="$(jq -cn --arg o "$oses" '["build"] + ($o | gsub(" "; "") | split(",") | map("install (\(.))")) | sort')"
   for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" --jq '.artifacts[]
       | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id'); do

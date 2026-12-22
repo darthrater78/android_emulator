@@ -21,15 +21,18 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import plistlib
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -38,7 +41,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 VERSION = "@@VERSION@@"
 REPO_URL = "@@REPO_URL@@"
@@ -47,6 +50,8 @@ HOME = Path.home()
 BASE = Path(os.environ.get("AEMU_BASE", str(HOME / "Library/Application Support/android-emu")))
 LOGS = Path(os.environ.get("AEMU_LOGS", str(HOME / "Library/Logs/android-emu")))
 AGENTS = Path(os.environ.get("AEMU_AGENTS", str(HOME / "Library/LaunchAgents")))
+APPLICATIONS = Path(os.environ.get("AEMU_APPLICATIONS", str(HOME / "Applications")))
+DESKTOP_FOLDER = Path(os.environ.get("AEMU_DESKTOP", str(HOME / "Desktop")))
 APP = BASE / "app"
 WEB_UI = APP / "web-ui"
 BIN = BASE / "bin" / "aemu"
@@ -67,6 +72,7 @@ WEB_STATE = STATE / "web"
 DEVICES_FILE = STATE / "devices.json"
 SETTINGS_FILE = STATE / "settings.json"
 SAVED_EXTENSIONS_FILE = STATE / "extensions.json"
+TOLD_FILE = STATE / "told.json"   # the version this Mac was last told about
 LOCK_FILE = STATE / "lock"
 ADB_SOCK = RUN / "adb.sock"
 PORT_FILE = RUN / "manager.port"   # its size is the manager's port, which the filter keeps Android away from
@@ -83,6 +89,7 @@ DEF_WEBUI_IP = "127.0.0.1"
 DEF_WEBUI_PORT = 8443
 WINDOWS = ("minimized", "hidden", "normal")   # a device's window on this Mac: in the Dock, none at all, or open
 DNS_MODES = ("mac", "network")   # which DNS servers devices get: those set on this Mac, or only those the network's DHCP gave it
+ON_OFF = ("on", "off")
 DEFAULT_SIZE = 6
 DEFAULT_CORES = 4
 MAX_SLOTS = 16
@@ -124,10 +131,15 @@ CHROMEOS_URL = f"https://commondatastorage.googleapis.com/chromium-browser-snaps
 LIMA, LINUX, CHROMEOS_ZIP = CHROMEOS / f"lima-{LIMA_VER}", CHROMEOS / f"debian-{LINUX_VER}.qcow2", CHROMEOS / f"chromeos-{CHROMEOS_BUILD}.zip"
 LINUX_ROSETTA = Path("/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta")
 CHROMEBOOK = "chromebook"
+# What a Chromebook is, apart from its settings: its disk, its firmware's memory, what this app noted about it, and the key
+# its Linux is known by, without which an older disk would be taken for a stranger after a reset.
+VM_STATE = ("disk", "vz-efi", "aemu.json", "ssh.known_hosts")
 CHROMEBOOK_RAM, CHROMEBOOK_SIZE, CHROMEBOOK_MIN_SIZE = 4, 20, 12   # GB
 SOCKET_PATH_MAX = 103          # macOS takes no longer path for a Unix socket
 
+RELEASE_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}(?:-\d{1,3})?\Z")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}\Z")
+NOT_A_NAME = {"all", "adb", "autostart", "manager", "update"}   # a word of ours, or the name of a log of ours
 TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}\Z")
 IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\Z")
 SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})\Z")
@@ -238,6 +250,9 @@ def settings() -> dict[str, Any]:
         s["dns"] = "network" if SETTINGS_FILE.exists() else "mac"
     if s.get("windows") not in WINDOWS:
         s["windows"] = WINDOWS[0]
+    for key in ("notify", "login"):
+        if s.get(key) not in ON_OFF:
+            s[key] = "on"
     return s
 
 
@@ -309,15 +324,22 @@ def adb(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
 class Lock:
     """The install-wide lock every changing command holds (the page shows it as busy)."""
 
+    def __init__(self, wait: int = 0) -> None:
+        self.wait = wait   # seconds
+
     def __enter__(self) -> "Lock":
         STATE.mkdir(parents=True, exist_ok=True)
         self.f = open(LOCK_FILE, "a+", encoding="utf-8")
-        try:
-            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self.f.close()
-            raise Fail("Another change is running. Try again when it's done.")
-        return self
+        end = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= end:
+                    self.f.close()
+                    raise Fail("Another change is running. Try again when it's done.") from None
+            time.sleep(0.2)
 
     def __exit__(self, *exc: Any) -> None:
         fcntl.flock(self.f, fcntl.LOCK_UN)
@@ -710,6 +732,9 @@ def prepare_avd(d: dict[str, Any]) -> None:
     """Creates the AVD on first use, then applies the keys this script owns."""
     ad = avd_dir(d["name"])
     cfg = read_ini(ad / "config.ini") or base_config(d)
+    if cfg.get("AvdId") != d["name"]:   # a renamed device, or a snapshot from before that
+        cfg.update({"AvdId": d["name"], "avd.ini.displayname": d["name"]})
+        (ad / "hardware-qemu.ini").unlink(missing_ok=True)   # the emulator writes it again, with the new paths
     cfg.update(owned_config(d))
     if not (ad / "userdata-qemu.img").exists():   # storage can change until the first boot
         cfg["disk.dataPartition.size"] = f"{d['size']}G"
@@ -996,16 +1021,22 @@ def need_rosetta() -> None:
                    "Then add the Chromebook again.")
 
 
+def new_vm(name: str) -> str:
+    """A free name for the VM of a Chromebook of that name."""
+    vm = next(f"cb{i}" for i in range(1, 100) if not (VMS / f"cb{i}").exists())
+    # Lima adds a random ending of 17 characters while it opens its connection.
+    if len(os.fsencode(screen_socket(name))) > SOCKET_PATH_MAX or len(os.fsencode(VMS / vm / "ssh.sock")) + 17 > SOCKET_PATH_MAX:
+        raise Fail("macOS can't make a connection with a path this long: pick a shorter name.")
+    return vm
+
+
 def add_chromebook(a: argparse.Namespace) -> None:
     if a.android:
         raise Fail("--android is for Android devices.")
     with Lock():
         devs = devices()
         name = new_device_name(CHROMEBOOK, a.name, devs)
-        vm = next(f"cb{i}" for i in range(1, 100) if not (VMS / f"cb{i}").exists())
-        # Lima adds a random ending of 17 characters while it opens its connection.
-        if len(os.fsencode(screen_socket(name))) > SOCKET_PATH_MAX or len(os.fsencode(VMS / vm / "ssh.sock")) + 17 > SOCKET_PATH_MAX:
-            raise Fail("macOS can't make a connection with a path this long: pick a shorter name.")
+        vm = new_vm(name)
         d = {"name": name, "type": CHROMEBOOK, "slot": free_slot(devs), "vm": vm,
              "size": checked_int(a.data_size, CHROMEBOOK_MIN_SIZE, 512, "Storage") or CHROMEBOOK_SIZE,
              "cores": checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or DEFAULT_CORES,
@@ -1049,9 +1080,15 @@ def set_up_vm(d: dict[str, Any], update: bool = False) -> None:
         return
     say("[android-emu] Installing or updating what this Chromebook needs. The first time takes a few minutes.")
     if build != have:
-        with open(CHROMEOS_ZIP, "rb") as f:
-            if in_vm(d, ["sudo", "dd", "of=/var/tmp/chromeos.zip", "bs=1M", "status=none"], timeout=600, stdin=f).returncode != 0:
-                raise Fail("Couldn't copy ChromeOS into the VM.")
+        for left in (2, 1, 0):   # right after its first boot, the VM sometimes isn't ready for it yet
+            with open(CHROMEOS_ZIP, "rb") as f:
+                p = in_vm(d, ["sudo", "dd", "of=/var/tmp/chromeos.zip", "bs=1M", "status=none"], timeout=600, stdin=f)
+            if p.returncode == 0:
+                break
+            say(f"[android-emu] Couldn't copy ChromeOS into the VM: {p.stderr.strip()[-300:] or 'no reason given'}")
+            if not left:
+                raise Fail("Couldn't copy ChromeOS into the VM. Press Start to try again.")
+            time.sleep(5)
     with open(CHROMEBOOK_SETUP, "rb") as f:
         p = in_vm(d, ["sudo", "bash", "-s", "--", build, CHROMEOS_SHA256, "linux", mark], timeout=1800, stdin=f)
     say(p.stdout.strip())
@@ -1084,8 +1121,8 @@ def in_vm_script(d: dict[str, Any], script: str, timeout: int) -> str:
     return p.stdout
 
 
-def count_linux_updates(d: dict[str, Any], ask_debian: bool) -> int:
-    out = in_vm_script(d, (LINUX_LISTS if ask_debian else "") + "apt-get -s full-upgrade", 400)
+def count_linux_updates(d: dict[str, Any], ask_debian: bool, timeout: int = 400) -> int:
+    out = in_vm_script(d, (LINUX_LISTS if ask_debian else "") + "apt-get -s full-upgrade", timeout)
     n = len(re.findall(r"^Inst ", out, re.M))
     note_vm_info(d, linux=n)
     return n
@@ -1156,14 +1193,16 @@ def chromebook_updates(d: dict[str, Any]) -> dict[str, Any]:
 
 def check_chromebooks() -> list[dict[str, Any]]:
     """For the update check: asks Debian for every running Chromebook. A stopped one keeps what was last seen."""
-    out = []
-    for d in devices():
-        if is_chromebook(d):
-            if device_state(d) == "active" and profile_of(d) != "offline":
-                with contextlib.suppress(Fail, OSError, subprocess.SubprocessError):
-                    count_linux_updates(d, True)
-            out.append({"device": d["name"], **chromebook_updates(d)})
-    return out
+    def ask(d: dict[str, Any]) -> None:
+        with contextlib.suppress(Fail, OSError, subprocess.SubprocessError):
+            count_linux_updates(d, True, 45)   # the page gives the whole check two minutes
+    books = [d for d in devices() if is_chromebook(d)]
+    asked = [threading.Thread(target=ask, args=(d,)) for d in books if device_state(d) == "active" and profile_of(d) != "offline"]
+    for t in asked:
+        t.start()
+    for t in asked:
+        t.join()
+    return [{"device": d["name"], **chromebook_updates(d)} for d in books]
 
 
 EXTENSION_DIR = "/usr/share/chromium/extensions"   # ChromeOS installs what is listed here by itself, when it opens
@@ -1376,6 +1415,8 @@ def start(d: dict[str, Any]) -> None:
         raise Fail(NO_FILTER)
     LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
     trim_log(LOGS / f"{d['name']}.log")
+    if not is_chromebook(d):
+        ensure_adb(settings())
     device_agent(d)
     if not agent_state(device_label(d["name"]))["pid"]:
         agent_unload(device_label(d["name"]))   # launchd keeps a stopped device's old rules until it is loaded again
@@ -1412,7 +1453,12 @@ def free_slot(devs: list[dict[str, Any]]) -> int:
 
 def next_name(kind: str, devs: list[dict[str, Any]]) -> str:
     names = {d["name"] for d in devs}
-    return next(f"{kind}-{i}" for i in range(1, 100) if f"{kind}-{i}" not in names)
+    return next(n for n in (f"{kind}-{i}" for i in range(1, 1000)) if n not in names and not has_leftovers(n))
+
+
+def has_leftovers(name: str) -> bool:
+    """Data or snapshots of a device of that name which was removed. A new one would inherit them."""
+    return avd_home(name).exists() or (SNAPSHOTS / name).exists()
 
 
 def checked_int(v: str | None, lo: int, hi: int, label: str) -> int | None:
@@ -1424,11 +1470,18 @@ def checked_int(v: str | None, lo: int, hi: int, label: str) -> int | None:
 
 
 def new_device_name(kind: str, wanted: str | None, devs: list[dict[str, Any]]) -> str:
-    name = wanted or next_name(kind, devs)
-    if not NAME_RE.match(name):
+    return checked_new_name(wanted or next_name(kind, devs), devs)
+
+
+def checked_new_name(name: str | None, devs: list[dict[str, Any]]) -> str:
+    if not name or not NAME_RE.match(name):
         raise Fail("Names are lowercase letters, digits and dashes (up to 31).")
+    if name in NOT_A_NAME:
+        raise Fail(f"{name} can't be the name of a device: pick another one.")
     if any(d["name"] == name for d in devs):
         raise Fail(f"There is already a device named {name}.")
+    if has_leftovers(name):
+        raise Fail(f"Data of an earlier {name} is still here: remove it with Clean up first, or pick another name.")
     return name
 
 
@@ -1442,8 +1495,6 @@ def cmd_add(kind: str, a: argparse.Namespace) -> None:
     with Lock():
         devs = devices()
         name = new_device_name(kind, a.name, devs)
-        if avd_home(name).exists():
-            raise Fail(f"Data of an earlier {name} is still here: remove it with Clean up first, or pick another name.")
         d = {"name": name, "type": kind, "slot": free_slot(devs),
              "size": checked_int(a.data_size, 2, 512, "Storage") or DEFAULT_SIZE,
              "cores": checked_int(a.cores, 1, os.cpu_count() or 1, "CPU cores") or DEFAULT_CORES,
@@ -1520,7 +1571,7 @@ def cmd_remove(name: str, purge: bool) -> None:
         if purge:
             shutil.rmtree(VMS / d["vm"] if is_chromebook(d) else avd_home(name), ignore_errors=True)
             shutil.rmtree(SNAPSHOTS / name, ignore_errors=True)
-            say(f"Removed {name}, its data and its snapshots." if not is_chromebook(d) else f"Removed {name} and its data.")
+            say(f"Removed {name}, its data and its snapshots.")
         else:
             say(f"Removed {name}. Its data stays until Clean up.")
 
@@ -1581,12 +1632,30 @@ def copy_disks(src: Path, dst: Path) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def copy_vm(src: Path, dst: Path) -> None:
+    """The same for a Chromebook: the files in VM_STATE."""
+    if not (src / "disk").exists() or not (src / "aemu.json").exists():
+        raise Fail("This Chromebook has no data yet: start it once first.")
+    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = Path(tempfile.mkdtemp(prefix=".copy-", dir=str(dst.parent)))
+    try:
+        for name in VM_STATE:
+            if (src / name).exists():
+                run(["/bin/cp", "-c", str(src / name), str(tmp / name)], timeout=1800, check=True)
+        os.replace(tmp, dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def snapshots(name: str) -> list[dict[str, Any]]:
     """Newest first."""
     out = []
     for p in (SNAPSHOTS / name).glob("*/meta.json"):
         meta = read_json(p, {})
         if NAME_RE.match(p.parent.name) and isinstance(meta, dict):
+            if meta.get("type") == CHROMEBOOK:
+                out.append({"name": p.parent.name, "created": str(meta.get("created", "")), "android": f"ChromeOS {meta.get('chromeos') or ''}".strip()})
+                continue
             image = str(meta.get("image") or FIRST_IMAGE.get(str(meta.get("type")), ""))
             if IMAGE_RE.match(image):
                 out.append({"name": p.parent.name, "created": str(meta.get("created", "")), "image": image, "android": android_name(image)})
@@ -1604,25 +1673,57 @@ def take_snapshot(d: dict[str, Any], snap: str) -> None:
     dest = snapshot_dir(d["name"], snap)
     if dest.exists():
         raise Fail(f"{d['name']} already has a snapshot named {snap}.")
-    copy_disks(avd_dir(d["name"]), dest / "avd")
-    write_json(dest / "meta.json", {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "type": d["type"], "size": d["size"], "image": image_of(d),
-                                    "animations_off": bool(d.get("animations_off"))})
+    meta = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "type": d["type"], "size": d["size"]}
+    try:
+        if is_chromebook(d):
+            copy_vm(VMS / d["vm"], dest / "vm")
+            meta |= {"chromeos": vm_info(d).get("version", ""), "extensions": d.get("extensions", {})}
+        else:
+            copy_disks(avd_dir(d["name"]), dest / "avd")
+            meta |= {"image": image_of(d), "animations_off": bool(d.get("animations_off"))}
+        write_json(dest / "meta.json", meta)
+    except BaseException:   # half of one would take up space, and its name, without being in the list
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
 
 
-def put_back(d: dict[str, Any], snap: str) -> None:
-    """Of a stopped device: its disks, storage size and Android version. The caller saves the device list."""
+def put_back(d: dict[str, Any], snap: str, save: Callable[[], None]) -> None:
+    """Of a stopped device: its disks, storage size and Android version. `save` stores the device list. All of it, or it
+    keeps what it had: never the disks of one time with the settings of another."""
     src, name = snapshot_dir(d["name"], snap), d["name"]
-    meta = read_json(src / "meta.json", {})
-    new, old = avd_home(name) / "restore.new", avd_home(name) / "restore.old"
+    meta, before = read_json(src / "meta.json", {}), dict(d)
+    home = VMS / d["vm"] if is_chromebook(d) else avd_home(name)
+    new, old = home / "restore.new", home / "restore.old"
     for left in (new, old):
         shutil.rmtree(left, ignore_errors=True)
-    copy_disks(src / "avd", new)
-    if avd_dir(name).exists():
-        os.replace(avd_dir(name), old)
-    os.replace(new, avd_dir(name))
+    if is_chromebook(d):
+        copy_vm(src / "vm", new)
+        old.mkdir()
+        parts = [(home / part, new / part, old / part) for part in VM_STATE]
+        d["size"], d["extensions"] = meta.get("size", d["size"]), meta.get("extensions", {})
+    else:
+        copy_disks(src / "avd", new)
+        parts = [(avd_dir(name), new, old)]
+        d["animations_off"] = bool(meta.get("animations_off"))
+        d["size"], d["image"] = meta.get("size", d["size"]), meta.get("image", FIRST_IMAGE[d["type"]])
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for here, there, kept in parts:
+            for a, b in ((here, kept), (there, here)):
+                if a.exists():
+                    os.replace(a, b)
+                    moved.append((a, b))
+        save()
+    except BaseException:
+        for a, b in reversed(moved):
+            os.replace(b, a)
+        shutil.rmtree(old, ignore_errors=True)   # everything is out of it again
+        d.clear()
+        d.update(before)
+        raise
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
-    d["animations_off"] = bool(meta.get("animations_off"))
-    d["size"], d["image"] = meta.get("size", d["size"]), meta.get("image", FIRST_IMAGE[d["type"]])
 
 
 def cmd_snapshot(name: str, snap: str | None) -> None:
@@ -1647,10 +1748,10 @@ def cmd_restore(name: str, snap: str) -> None:
             raise Fail(f"{name} has no snapshot named {snap}.")
         if meta.get("type") != d["type"]:
             raise Fail(f"That snapshot is of a {meta.get('type')}, and {name} is a {d['type']}.")
-        ensure_image(str(meta.get("image") or FIRST_IMAGE[d["type"]]))
+        if not is_chromebook(d):
+            ensure_image(str(meta.get("image") or FIRST_IMAGE[d["type"]]))
         with paused(d):
-            put_back(d, snap)
-            save_devices(devs)
+            put_back(d, snap, lambda: save_devices(devs))
         say(f"{name} is back to snapshot {snap}.")
 
 
@@ -1694,7 +1795,7 @@ def cmd_upgrade(name: str, version: str | None) -> None:
             stop(d)
         if not ok:
             if snap:
-                put_back(d, snap)
+                put_back(d, snap, lambda: save_devices(devs))
             d["image"] = old
             save_devices(devs)
             prepare_avd(d)
@@ -1730,23 +1831,67 @@ def cmd_delete_snapshot(name: str, snap: str) -> None:
 def cmd_clone(name: str, new: str | None) -> None:
     with Lock():
         devs, src = devices(), find_device(name)
-        new = new or next_name(src["type"], devs)
-        if not NAME_RE.match(new):
-            raise Fail("Names are lowercase letters, digits and dashes (up to 31).")
-        if any(x["name"] == new for x in devs) or avd_home(new).exists():
-            raise Fail(f"There is already a device, or data of one, named {new}.")
+        new = new_device_name(src["type"], new, devs)
         d = {**src, "name": new, "slot": free_slot(devs), "autostart": False}
+        if is_chromebook(src):
+            d["vm"] = new_vm(new)
+            if not (VMS / src["vm"] / "aemu.json").exists():
+                raise Fail("This Chromebook has no data yet: start it once first.")
+            with paused(src):
+                p = limactl(["clone", src["vm"], d["vm"]], timeout=600)   # gives the copy an identity of its own
+            if p.returncode != 0:
+                shutil.rmtree(VMS / d["vm"], ignore_errors=True)
+                raise Fail(f"Couldn't clone {name}: {p.stderr.strip()[-400:]}")
+            write_json(vm_info_file(d), vm_info(src))
+            save_devices(devs + [d])
+            say(f"Cloned {name} to {new}.")
+            start(d)
+            return
         with paused(src):
             copy_disks(avd_dir(name), avd_dir(new))
-        # The disks refer to each other by file name only; just the AVD's own name changes.
-        (avd_dir(new) / "hardware-qemu.ini").unlink(missing_ok=True)
-        cfg = read_ini(avd_dir(new) / "config.ini")
-        cfg.update({"AvdId": new, "avd.ini.displayname": new})
-        write_ini(avd_dir(new) / "config.ini", cfg)
-        prepare_avd(d)
+        prepare_avd(d)   # the disks refer to each other by file name only, so just the AVD's own name changes
         save_devices(devs + [d])
         say(f"Cloned {name} to {new}.")
         start(d)
+
+
+def cmd_rename(name: str, new: str | None) -> None:
+    """Everything that carries the name moves with it, or nothing does. A Chromebook's VM has a name of its own."""
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        if new == name:
+            raise Fail(f"It is already named {name}.")
+        new = checked_new_name(new, devs)
+        if is_chromebook(d) and len(os.fsencode(screen_socket(new))) > SOCKET_PATH_MAX:
+            raise Fail("macOS can't make a connection with a path this long: pick a shorter name.")
+        was = device_state(d) in ("active", "activating")
+        stop(d)
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for old_path, new_path in ((avd_home(name), avd_home(new)), (avd_home(new) / f"{name}.avd", avd_dir(new)), (SNAPSHOTS / name, SNAPSHOTS / new),
+                                       (LOGS / f"{name}.log", LOGS / f"{new}.log")):
+                if old_path.exists():
+                    os.rename(old_path, new_path)
+                    moved.append((old_path, new_path))
+            d["name"] = new
+            save_devices(devs)
+        except OSError as e:
+            for old_path, new_path in reversed(moved):
+                os.rename(new_path, old_path)
+            d["name"] = name
+            if was:
+                start(d)
+            raise Fail(f"Couldn't rename {name}, so it keeps its name: {e.strerror or e}") from None
+        device_plist(name).unlink(missing_ok=True)
+        (avd_home(new) / f"{name}.ini").unlink(missing_ok=True)
+        if not is_chromebook(d) and avd_dir(new).exists():
+            prepare_avd(d)
+        say(f"{name} is now named {new}.")
+        if was:
+            start(d)
 
 
 # ---------------------------------------------------------------- in-device settings (adb, immediate)
@@ -2106,7 +2251,7 @@ def device_json(d: dict[str, Any]) -> dict[str, Any]:
     if is_chromebook(d):
         # No memory figure: macOS runs the VM in a process of its own that doesn't say whose it is.
         return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"], "state": device_state(d), "booted": True,
-                "data_mb": dir_mb(VMS / d["vm"]), "mem_mb": None, "since": run_info.get("since", ""), "profile": profile_of(d), "snapshots": [],
+                "data_mb": dir_mb(VMS / d["vm"]), "mem_mb": None, "since": run_info.get("since", ""), "profile": profile_of(d), "snapshots": snapshots(d["name"]),
                 "cores": d.get("cores", DEFAULT_CORES), "memory_gb": d.get("memory", CHROMEBOOK_RAM), **chromebook_updates(d), "autostart": bool(d.get("autostart"))}
     return {"name": d["name"], "type": d["type"], "size_gb": d["size"], "slot": d["slot"],
             "state": device_state(d), "booted": (avd_dir(d["name"]) / "userdata-qemu.img").exists(),
@@ -2134,10 +2279,10 @@ def leftovers_json() -> list[dict[str, Any]]:
 
 def status_json() -> dict[str, Any]:
     s = settings()
-    return {"version": VERSION, "settings": {"tz": s["tz"], "windows": s["windows"], "dns": s["dns"]},
+    return {"version": VERSION, "settings": {"tz": s["tz"], "windows": s["windows"], "dns": s["dns"], "notify": s["notify"]},
             "host": host_json(s), "busy": is_busy(),
             "instances": [device_json(d) for d in devices()], "leftovers": leftovers_json(),
-            "webui": {"addresses": mac_addresses(), "installed": (AGENTS / f"{LABEL}.manager.plist").exists(),
+            "webui": {"addresses": mac_addresses(), "installed": any((x / f"{LABEL}.manager.plist").exists() for x in (AGENTS, DEVICE_AGENTS)), "login": s["login"] == "on", "shortcut": bool(shortcut()),
                       "port": s["webui_port"], "ip": s["webui_ip"]}}
 
 
@@ -2187,16 +2332,30 @@ def cmd_diagnostics() -> None:
 
 
 # ---------------------------------------------------------------- settings, cleanup, uninstall
-def cmd_settings(tz: str | None, windows: str | None, dns: str | None, restart: bool) -> None:
+def cmd_settings(tz: str | None, windows: str | None, dns: str | None, restart: bool, notify: str | None = None) -> None:
     if tz and (not TZ_RE.match(tz) or not Path("/usr/share/zoneinfo", tz).is_file()):
         raise Fail(f"Unknown time zone: {tz}")
     with Lock():
         s = settings()
-        s["tz"], s["windows"], s["dns"] = tz or s["tz"], windows or s["windows"], dns or s["dns"]
+        s["tz"], s["windows"], s["dns"], s["notify"] = tz or s["tz"], windows or s["windows"], dns or s["dns"], notify or s["notify"]
         write_json(SETTINGS_FILE, s)
     say(f"Time zone {s['tz']}, device windows {s['windows']}, DNS servers {'of the network only' if s['dns'] == 'network' else 'of this Mac'}; devices pick it up when they restart.")
     if restart:
         cmd_service("restart", "all")
+
+
+def cmd_tell_update(version: str) -> None:
+    """A notification on this Mac, once for each version. macOS shows it as coming from Script Editor.
+    Without the lock: a long job must not cost it a day."""
+    if not RELEASE_RE.match(version):
+        raise Fail("That isn't a version.")
+    if settings()["notify"] != "on" or read_json(TOLD_FILE, {}).get("version") == version:
+        return
+    p = run(["/usr/bin/osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run", "--",
+             "Open the device page and press Update. Nothing installs by itself.", f"Android emulator manager {version} is available"], timeout=20)
+    if p.returncode != 0:
+        raise Fail(f"macOS didn't show the notification: {p.stderr.strip()[:200]}")
+    write_json(TOLD_FILE, {"version": version})
 
 
 def mac_addresses() -> list[str]:
@@ -2244,8 +2403,21 @@ def cmd_restart_manager(delay: bool) -> None:
 
 
 def manager_answers(port: int) -> bool:
-    p = run([CURL, "-sk", "-m", "3", f"https://127.0.0.1:{port}/healthz"], timeout=10)
-    return p.returncode == 0 and p.stdout == "ok"
+    """Ours: while it is off, another account's program could take the port. Only ours has the key of this certificate."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE   # nobody signed it: compared with our own copy instead
+    page = http.client.HTTPSConnection("127.0.0.1", port, timeout=3, context=context)
+    try:
+        page.connect()
+        if page.sock.getpeercert(True) != ssl.PEM_cert_to_DER_cert((TLS / "web-ui.crt").read_text(encoding="utf-8")):
+            return False
+        page.request("GET", "/healthz")
+        answer = page.getresponse()
+        return answer.status == 200 and answer.read(9) == b"ok"
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        page.close()
 
 
 def cmd_break_glass() -> None:
@@ -2316,7 +2488,9 @@ def cmd_uninstall() -> None:
     for name in ("autostart", "manager"):   # before the files go: a running manager would write new ones
         agent_unload(f"{LABEL}.{name}")
     for name in ("adb", "manager", "autostart"):
-        (AGENTS / f"{LABEL}.{name}.plist").unlink(missing_ok=True)
+        for folder in (AGENTS, DEVICE_AGENTS):
+            (folder / f"{LABEL}.{name}.plist").unlink(missing_ok=True)
+    remove_app()
     shutil.rmtree(LOGS, ignore_errors=True)
     shutil.rmtree(BASE, ignore_errors=True)
 
@@ -2374,10 +2548,124 @@ def manager_env(s: dict[str, Any]) -> dict[str, str]:
             "WEBUI_KEEP_AWAKE": "" if s["webui_ip"] == "127.0.0.1" else "1", "WEBUI_IP": s["webui_ip"], "WEBUI_PORT": str(s["webui_port"]), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 
 
+def server_plist(name: str, s: dict[str, Any]) -> Path:
+    """Of the manager or adb. macOS starts everything in LaunchAgents at login; kept with the devices' own, it only runs
+    when someone starts it. Never in both places: it moves there, so only for a command that holds the lock."""
+    here, other = (AGENTS, DEVICE_AGENTS) if s["login"] == "on" else (DEVICE_AGENTS, AGENTS)
+    plist = here / f"{LABEL}.{name}.plist"
+    if (other / plist.name).exists():
+        here.mkdir(parents=True, exist_ok=True)
+        os.replace(other / plist.name, plist)
+    return plist
+
+
+def cmd_login(on: bool) -> None:
+    """Whether the manager starts when someone logs in to this Mac. What runs now keeps running."""
+    with Lock():
+        s = settings()
+        s["login"] = "on" if on else "off"
+        write_json(SETTINGS_FILE, s)
+        for name in ("manager", "adb"):
+            server_plist(name, s)
+    say("The manager starts when you log in to this Mac." if on else f"The manager no longer starts by itself. After a restart of the Mac, start it with: '{BIN}' --restart-manager")
+
+
+# ---------------------------------------------------------------- the app to double-click
+APP_NAME = "Android emulator manager.app"
+
+
+def make_app() -> None:
+    """In the person's own Applications folder: starts the manager if it isn't running, and opens this Mac's own page.
+    It is a script in an app's clothes, made here and not downloaded, so macOS opens it without questions."""
+    with tempfile.TemporaryDirectory(dir=str(BASE), prefix=".app-") as tmp:
+        new = Path(tmp) / APP_NAME
+        (new / "Contents/MacOS").mkdir(parents=True)
+        (new / "Contents/Resources").mkdir()
+        with open(new / "Contents/Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleName": "Android emulator manager", "CFBundleIdentifier": f"{LABEL}.app", "CFBundleExecutable": "open", "CFBundleIconFile": "app",
+                           "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION, "LSUIElement": True,
+                           "LSArchitecturePriority": ["arm64"], "LSRequiresNativeExecution": True}, f)   # or macOS asks for Rosetta
+        script = new / "Contents/MacOS/open"
+        script.write_text(f"#!/bin/sh\nexec {shlex.quote(str(BIN))} --open\n", encoding="utf-8")
+        script.chmod(0o755)
+        shutil.copyfile(APP / "app.icns", new / "Contents/Resources/app.icns")
+        APPLICATIONS.mkdir(parents=True, exist_ok=True)
+        remove_app(keep_shortcut=True)
+        if os.path.lexists(APPLICATIONS / APP_NAME):
+            raise Fail(f"There is already something else named {APP_NAME} in {APPLICATIONS}. Move it away, then try again.")
+        os.replace(new, APPLICATIONS / APP_NAME)
+
+
+def our_app(path: Path) -> bool:
+    if path.is_symlink():   # we make no links there
+        return False
+    try:
+        with open(path / "Contents/Info.plist", "rb") as f:
+            return bool(plistlib.load(f).get("CFBundleIdentifier") == f"{LABEL}.app")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+
+
+def shortcut() -> Path | None:
+    """The one on the Desktop, if it is there and ours."""
+    link = DESKTOP_FOLDER / APP_NAME
+    try:
+        return link if os.readlink(link) == str(APPLICATIONS / APP_NAME) else None
+    except OSError:
+        return None
+
+
+def remove_app(keep_shortcut: bool = False) -> None:
+    if not keep_shortcut and (link := shortcut()):
+        link.unlink(missing_ok=True)
+    if our_app(APPLICATIONS / APP_NAME):
+        shutil.rmtree(APPLICATIONS / APP_NAME, ignore_errors=True)
+
+
+def cmd_shortcut(on: bool) -> None:
+    if not on:
+        if link := shortcut():
+            try:
+                link.unlink(missing_ok=True)
+            except PermissionError:
+                raise Fail("macOS didn't allow it. Drag the shortcut from the Desktop to the Trash yourself.") from None
+        return say("The Desktop has no shortcut to the manager.")
+    if not our_app(APPLICATIONS / APP_NAME):
+        with Lock():
+            make_app()
+    if not shortcut():   # without the lock: macOS may ask first, and wait for the answer
+        try:
+            os.symlink(APPLICATIONS / APP_NAME, DESKTOP_FOLDER / APP_NAME)
+        except FileExistsError:
+            raise Fail(f"There is already something else named {APP_NAME} on the Desktop.") from None
+        except PermissionError:
+            raise Fail("macOS didn't allow it. Allow access to the Desktop under System Settings > Privacy & Security > Files and Folders, or drag the app there "
+                       "yourself: it is in the Applications folder of your home folder.") from None
+    say("The shortcut is on the Desktop.")
+
+
+def cmd_open() -> None:
+    """What the app does. It has no window, so a failure is shown as a message."""
+    s = settings()
+    try:
+        if not manager_answers(s["webui_port"]):
+            with Lock():
+                load_manager(s)
+            end = time.monotonic() + 30
+            while not manager_answers(s["webui_port"]):
+                if time.monotonic() > end:
+                    raise Fail(f"The manager doesn't start. Its log: {LOGS / 'manager.log'}")
+                time.sleep(0.5)
+        run(["/usr/bin/open", f"https://localhost:{s['webui_port']}/local"], timeout=15, check=True)
+    except (Fail, OSError, subprocess.SubprocessError) as e:
+        run(["/usr/bin/osascript", "-e", "on run argv", "-e", 'display alert "Android emulator manager" message (item 1 of argv) giving up after 60', "-e", "end run", "--", str(e)], timeout=90)
+        raise
+
+
 def install_agents(s: dict[str, Any]) -> None:
     LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
-    adb_plist, label = AGENTS / f"{LABEL}.adb.plist", f"{LABEL}.adb"
+    adb_plist, label = server_plist("adb", s), f"{LABEL}.adb"
     env = android_env()
     write_plist(adb_plist, f"{LABEL}.adb", [str(SDK / "platform-tools/adb"), "-L", f"localfilesystem:{ADB_SOCK}", "server", "nodaemon"],
                 LOGS / "adb.log", True, {k: env[k] for k in ("HOME", "ANDROID_USER_HOME", "ANDROID_HOME")})
@@ -2387,10 +2675,18 @@ def install_agents(s: dict[str, Any]) -> None:
     load_manager(s)
 
 
+def ensure_adb(s: dict[str, Any]) -> None:
+    """After a login without the manager, nothing has started it yet."""
+    plist = server_plist("adb", s)
+    if plist.exists() and not agent_state(f"{LABEL}.adb")["loaded"]:
+        agent_load(plist, f"{LABEL}.adb")
+
+
 def load_manager(s: dict[str, Any]) -> None:
     """(Re)starts the manager with the current settings."""
     label = f"{LABEL}.manager"
-    plist = AGENTS / f"{label}.plist"
+    plist = server_plist("manager", s)
+    ensure_adb(s)
     write_plist(plist, label, [str(PYTHON), "-I", str(APP / "server.py")], LOGS / "manager.log", True, manager_env(s))
     agent_unload(label)
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2426,7 +2722,7 @@ def cmd_install(a: argparse.Namespace) -> None:
         raise Fail("This installer is for Macs with Apple silicon.")
     if os.geteuid() == 0:
         raise Fail("Run the installer as yourself, not with sudo: everything goes in your own Library.")
-    with Lock():
+    with Lock(wait=600):   # its files are in place already, so it must not stop here
         s = settings()
         if a.web_ui_ip is not None:
             if not IP_RE.match(a.web_ui_ip):
@@ -2449,8 +2745,12 @@ def cmd_install(a: argparse.Namespace) -> None:
         make_cert(s["webui_ip"])
         first_visit = needs_password(s)   # first: it creates the sign-in file the manager needs to start
         install_agents(s)
+        try:
+            make_app()
+        except (Fail, OSError) as e:   # everything else works without it
+            say(f"WARNING: the app to double-click couldn't be made: {e}")
     here = f"https://localhost:{s['webui_port']}/"
-    say(f"\nandroid-emu {VERSION} is installed.\n  On this Mac:       {here}\n  Settings and help: {here}local (this Mac only, no sign-in)")
+    say(f"\nandroid-emu {VERSION} is installed.\n  On this Mac:       {here}\n  Settings and help: {here}local (this Mac only, no sign-in)\n  Or open:           {APPLICATIONS / APP_NAME}")
     if s["webui_ip"] != "127.0.0.1":
         say(f"  On your network:   https://{s['webui_ip']}:{s['webui_port']}/")
     if first_visit:
@@ -2532,7 +2832,7 @@ def cmd_update_sdk(restart: bool) -> None:
             install_sdk(sorted(images_in_use() | set(installed_images())), False)
             label = f"{LABEL}.adb"
             agent_unload(label)
-            agent_load(AGENTS / f"{label}.plist", label)
+            agent_load(server_plist("adb", settings()), label)
         finally:
             for d in running:
                 start(d)
@@ -2584,7 +2884,7 @@ def parser() -> argparse.ArgumentParser:
     add("--android", metavar="API", help="Android version for --device and --upgrade, for example 37.2 (default: the newest)")
     add("--android-versions", action="store_true"), add("--upgrade", metavar="NAME")
     add("--snapshot", metavar="NAME"), add("--restore", metavar="NAME"), add("--delete-snapshot", metavar="NAME")
-    add("--snapshot-name"), add("--clone", metavar="NAME"), add("--new-name")
+    add("--snapshot-name"), add("--clone", metavar="NAME"), add("--rename", metavar="NAME"), add("--new-name", help="with --clone or --rename")
     for verb in ("start", "stop", "restart"):
         add(f"--{verb}", metavar="NAME|all")
     add("--reset"), add("--remove"), add("--purge", action="store_true"), add("--yes", action="store_true")
@@ -2603,6 +2903,11 @@ def parser() -> argparse.ArgumentParser:
     add("--check-updates", action="store_true"), add("--update-app", action="store_true"), add("--update-sdk", action="store_true")
     add("--update-linux", metavar="NAME", help="a Chromebook's Linux packages"), add("--update-chromeos", metavar="NAME", help="a Chromebook's ChromeOS")
     add("--dns", choices=DNS_MODES, help="DNS servers devices use: the Mac's, or only those your network's DHCP hands out")
+    add("--open", action="store_true", help="start the manager if needed, and open this Mac's own page")
+    add("--shortcut", choices=ON_OFF, help="an icon on the Desktop that does the same")
+    add("--login", choices=ON_OFF, help="start the manager when you log in to this Mac")
+    add("--notify", choices=ON_OFF, help="tell this Mac when a new version is out")
+    add("--tell-update", metavar="VERSION", help=argparse.SUPPRESS)
     add("--windows", choices=WINDOWS, help="how device windows start on this Mac")
     add("--set-address", action="store_true", help="move the manager to --web-ui-ip and/or --web-ui-port")
     add("--restart-manager", action="store_true"), add("--restart-manager-soon", action="store_true", help=argparse.SUPPRESS), add("--delay", action="store_true", help=argparse.SUPPRESS)
@@ -2618,7 +2923,7 @@ def need_yes(a: argparse.Namespace, what: str) -> None:
 
 # Options that name a device and only make sense for Android.
 ANDROID_ONLY = ("keyboard_on", "keyboard_off", "animations_on", "animations_off", "rotate", "display", "lock_extension", "unlock_extension",
-                "upgrade", "snapshot", "restore", "delete_snapshot", "clone")
+                "upgrade")
 
 
 def dispatch(a: argparse.Namespace) -> int:
@@ -2650,7 +2955,11 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.restart_manager, lambda: cmd_restart_manager(a.delay)),
         (a.restart_manager_soon, restart_manager_later),
         (a.break_glass, cmd_break_glass),
-        (a.tz or a.windows or a.dns, lambda: cmd_settings(a.tz, a.windows, a.dns, a.restart == "all")),
+        (a.open, cmd_open),
+        (a.shortcut, lambda: cmd_shortcut(a.shortcut == "on")),
+        (a.login, lambda: cmd_login(a.login == "on")),
+        (a.tell_update, lambda: cmd_tell_update(a.tell_update)),
+        (a.tz or a.windows or a.dns or a.notify, lambda: cmd_settings(a.tz, a.windows, a.dns, a.restart == "all", a.notify)),
         (a.start or a.stop or a.restart, lambda: cmd_service(
             "start" if a.start else "stop" if a.stop else "restart", a.start or a.stop or a.restart)),
         (a.device, lambda: cmd_add(a.device, a)),
@@ -2669,6 +2978,7 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.restore, lambda: (need_yes(a, "Restoring over the device's current state"), cmd_restore(a.restore, a.snapshot_name))),
         (a.delete_snapshot, lambda: (need_yes(a, "Deleting a snapshot"), cmd_delete_snapshot(a.delete_snapshot, a.snapshot_name))),
         (a.clone, lambda: cmd_clone(a.clone, a.new_name)),
+        (a.rename, lambda: cmd_rename(a.rename, a.new_name)),
         (a.name, lambda: cmd_change(a)),
     ]
     if a.run:

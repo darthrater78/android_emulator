@@ -1,6 +1,6 @@
 # Android emulators and Chromebooks on a Mac, with a web manager
 
-[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
+[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22-2) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
 
 Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets and desktops** with the Google Play Store, and for **ChromeOS**, as virtual Chromebooks. You use them from any browser on your network.
 
@@ -22,7 +22,7 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 | **Chrome extensions** | **No** | Yes | Yes |
 | **Extensions from outside the Web Store** | **No** | Only locked in place | Yes |
 | **Network profiles** | Yes | Yes | Yes |
-| **Snapshots and clones** | Yes | Yes | **No** |
+| **Snapshots and clones** | Yes | Yes | Yes |
 | **Copy and paste** | Both ways | Only into it | Both ways |
 | **Rotate** | Yes | **No** | **No** |
 | **Memory** | 3 GB, tablet 4 GB | 4 GB | 4 GB, can be changed |
@@ -82,12 +82,12 @@ curl -fLO https://github.com/darthrater78/android_emulator/releases/latest/downl
 3. With GitHub's `gh` you can also check that this repository built it: `gh attestation verify setup-android-emu-macos.sh --repo darthrater78/android_emulator`
 4. Run it with `bash`.
 
-Every version is installed and tried on fresh macOS 15 and 26 machines before it is released.
+Every version is installed and tried on fresh macOS 26 and 27 machines before it is released.
 </details>
 
 ### Use it from other computers
 
-1. On the Mac, open `https://localhost:8443/local`.
+1. On the Mac, open **Android emulator manager** (on the Desktop, in Spotlight, or in the Applications folder of your home folder), or `https://localhost:8443/local`.
 2. Under **Address**, pick the Mac's network address and press **Move the manager**.
 3. On the other computer, open `https://<that address>:8443`.
 
@@ -96,7 +96,7 @@ Reserve the address in your router, so it doesn't change.
 ### Update, start and uninstall
 
 - **Update:** press **Updates** on the page. It shows what's new. Your devices are kept.
-- **After a restart of the Mac,** the page is there once you log in, but devices stay off until you press **Start**. To change that for one, turn on **Start with this Mac** under Manage.
+- **After a restart of the Mac,** the page is there once you log in (you can turn that off on the Mac's own page, under **Starting with this Mac**), but devices stay off until you press **Start**. To change that for one, turn on **Start with this Mac** under Manage.
 - **Uninstall:** **Settings**, then **Uninstall everything…** This deletes every device too. Without the page: `"$HOME/Library/Application Support/android-emu/bin/aemu" --uninstall --yes`
 
 ## Using it
@@ -149,10 +149,14 @@ It sets which servers devices are given. It doesn't stop an app that contacts a 
 
 It applies when a device next starts. If you had this app before the switch existed, it is on, because that is how it always worked.
 
+**Install an app from an APK file:** on a running phone, tablet or Android desktop, open **Controls > Install an app**, or drop the file on its screen. It has to be made for ARM processors (arm64-v8a), as most apps are. If an app comes in several APK files, choose them all; unpack an `.xapk` or `.apks` first. Android's own Play Protect may still refuse an app.
+
+**Rename** any device under **Manage**. Everything in it stays; if it is running, it restarts.
+
 ### Android versions, snapshots and clones
 
 - **Android version:** you pick one when you add a device, and can move to a newer one later. Apps and data stay. There is no way back except the snapshot it takes first.
-- **Snapshot:** saves a device as it is now, to go back to later.
+- **Snapshot:** saves a device as it is now, to go back to later. On a Chromebook too, and also after a **Reset**.
 - **Clone:** makes a second device from it.
 - **Disk space:** each Android version takes 3 to 5 GB. **Clean up…** in Settings removes what nothing needs any more.
 
@@ -166,6 +170,7 @@ It applies when a device next starts. If you had this app before the switch exis
 
 - **Rosetta is missing?** The page tells you. Run `softwareupdate --install-rosetta` in Terminal, then add the Chromebook again.
 - **The first click does nothing?** That can happen right after the very first start. Click again.
+- **A text editor,** like Notepad: Google's **Text** isn't built in, but installs like an extension, with the ID `mmfbcljfglbokpmkimbfghdkjmjhdgbg`. Then find it in the Launcher.
 - **Ctrl+V on a Mac** pastes what was last copied *inside* ChromeOS. Cmd+V pastes from your Mac.
 
 **Updates,** under Manage:
@@ -191,7 +196,7 @@ This guide has moved: [Pushing a Chrome extension to an Android desktop](docs/pu
 
 ## On the Mac itself
 
-`https://localhost:8443/local` has settings and troubleshooting **without a sign-in**. Type the whole address, with `https://` and `:8443`.
+**Android emulator manager** on the Mac opens settings and troubleshooting, and starts the manager first if it isn't running. The page is `https://localhost:8443/local`, **without a sign-in**. Type the whole address, with `https://` and `:8443`.
 
 - **You can** change the address, time zone and windows, start and stop devices, update, and read logs.
 - **You can't** see a device's screen, add a device or delete anything.
@@ -254,7 +259,7 @@ While the page is open to your network, the manager keeps the Mac awake on AC po
 <details>
 <summary><b>From Terminal</b></summary>
 
-Everything the page does also works from Terminal. For the full list: `"$HOME/Library/Application Support/android-emu/bin/aemu" --help`. For example:
+Everything the page does also works from Terminal, except installing APK files. For the full list: `"$HOME/Library/Application Support/android-emu/bin/aemu" --help`. For example:
 
 ```bash
 "$HOME/Library/Application Support/android-emu/bin/aemu" --device desktop
@@ -279,6 +284,22 @@ bash tools/test.sh                 # the automated tests
 ```
 
 The build bundles the browser's Android video player (the [Tango](https://github.com/yume-chan/ya-webadb) libraries) and Chromebook screen ([noVNC](https://github.com/novnc/noVNC)), compiles the network filter (`src/macos/netfilter.c`) and packs everything into one installer. `DESIGN.md` defines the look of the page.
+
+### How a change is tested and released
+
+Every change goes through a pull request. GitHub Actions then runs these checks, and nothing is merged until the first one passes:
+
+| Step | What it does | Where |
+|---|---|---|
+| **Build and test** | Checks the npm packages for known security problems, builds the installer and runs all automated tests | Mac |
+| **Install** | Installs that same file on a new macOS 26 and a new macOS 27, uses it the way a new user would, and uninstalls it | Mac |
+| **Code checks** | CodeQL looks for security problems, dependency review refuses new packages with serious ones, and linters check scripts and workflows | GitHub's Linux machines |
+
+**A release** starts when the maintainer pushes a version tag. It isn't built again: the release publishes the very file that passed both Mac steps, with its checksum and a signed proof that this repository published it. If one of them failed, or a file that goes into the installer has changed since, nothing is published.
+
+**The Mac steps** usually run on the maintainer's own Mac, because GitHub has few Macs. Each job gets a new virtual machine that can't reach that Mac or its network and is deleted afterwards. Pull requests from forks and from Dependabot never run there, but on GitHub's Macs, and there on macOS 26 only.
+
+**Dependabot** proposes updates of the packages every week. The same files are never tested on a Mac twice, and changes to documentation alone don't need one.
 
 ## Security architecture
 

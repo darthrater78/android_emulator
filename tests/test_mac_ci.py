@@ -29,6 +29,7 @@ def load() -> Any:
 class MacCi(unittest.TestCase):
     def setUp(self) -> None:
         self.m = load()
+        self.m.SIGN_OFF = 0.05
         self.ours = {**OURS, "head_repository": {"full_name": self.m.REPO}}
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
@@ -100,6 +101,12 @@ class MacCi(unittest.TestCase):
         result, _ = self.follow([{"id": 1, "status": "queued", "labels": ["aemu-macos-15-5"]}], work, polls=1)
         self.assertEqual(str(result), "a VM is left")
 
+    def test_a_runner_may_sign_off_after_the_run_ended(self) -> None:
+        ended, cut = self.m.stop, []
+        self.m.SIGN_OFF = 9
+        self.follow([{"id": 1, "status": "queued", "labels": ["aemu-macos-26-5"]}], lambda *_: cut.append(ended.wait(0.1)), polls=1)
+        self.assertEqual(cut, [False])   # not told to stop in the meantime
+
     def test_giving_up_is_no_failure(self) -> None:
         ended = self.m.stop
         def work(*_: Any) -> None:
@@ -139,12 +146,12 @@ class MacCi(unittest.TestCase):
             with self.assertRaises(self.m.Fail):
                 self.m.dns_servers()   # none: better no VM than one that asks somewhere else
 
-    def start(self, answers: dict[str, Any], mark: bool = True) -> tuple[Any, Any, str]:
+    def start(self, answers: dict[str, Any], mark: bool = True, booted: bool = True) -> tuple[Any, Any, str]:
         """A VM whose limactl is alive and gives these answers. Returns it, how Popen was called and why it was refused."""
         vm = self.m.Vm(self.work, "26", "job-1")
         vm.lima = mock.Mock(return_value=mock.Mock(returncode=0, stderr=""))
         good = mock.Mock(returncode=0, stdout="", stderr="")
-        vm.run = mock.Mock(side_effect=lambda script, *a, **k: next((mock.Mock(returncode=0, stdout=v, stderr="") for key, v in answers.items() if key in script), good))
+        vm.run = mock.Mock(side_effect=lambda script, *a, **k: mock.Mock(returncode=1) if not booted and "lima-boot-done" in script else next((mock.Mock(returncode=0, stdout=v, stderr="") for key, v in answers.items() if key in script), good))
         if mark:
             (self.work / "job-1.mark").touch()
         clock = iter(range(10**6))
@@ -174,12 +181,14 @@ class MacCi(unittest.TestCase):
         for closed in ("10.0.0.1 80", "10.0.0.53 443", "192.168.5.2 22", "@192.168.5.3 github.com", "@192.168.5.2 this-mac.local"):
             self.assertIn(closed, probe)
         asked = [c.args[0] for c in vm.run.call_args_list]
-        clock, dns = (next(i for i, x in enumerate(asked) if key in x) for key in ("date -u", "networksetup"))
+        booted, clock, dns = (next(i for i, x in enumerate(asked) if key in x) for key in ("lima-boot-done", "date -u", "networksetup"))
+        self.assertLess(booted, dns)   # until then Lima would put its own DNS server back
         self.assertLess(clock, dns)   # a jump of the clock later on stops lookups for up to a minute
         (self.work / "job-1.mark").unlink()
         self.assertIn("filter", self.start(fine, mark=False)[2])   # limactl lives on: only the missing mark tells
         for bad in ("reached 10.0.0.1 80\nonline\n", "Lima looked up localhost.\nonline\n", ""):
             self.assertIn("isolated", self.start({**fine, "nc -z": bad})[2])
+        self.assertIn("start-up", self.start(fine, booted=False)[2])
         self.assertIn("DNS", self.start({**fine, "scutil": "home.example,10.0.0.53\n"})[2])
 
     def desktop(self, polls: list[Any], alive: Any = None) -> Any:

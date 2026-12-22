@@ -87,8 +87,21 @@ bash "$installer" --accept-licenses --no-image < /dev/null
 answers
 expect 303 "installing over it keeps the password" -H "Origin: $url" --data-urlencode "password=x$password" "$url/login"
 
+[ -d "$HOME/Applications/Android emulator manager.app" ] || fail "no app to double-click"
+ok "the app to double-click"
+"$aemu" --login off
+[ ! -e "$agents/local.android-emu.manager.plist" ] || fail "it would still start at login"
+launchctl bootout "gui/$(id -u)/local.android-emu.manager"
+for _ in $(seq 60); do curl -sk -m 2 -o /dev/null "$url/healthz" || break; sleep 0.5; done
+expect 000 "the manager is stopped" "$url/healthz"
+open -W "$HOME/Applications/Android emulator manager.app" || true   # a hosted Mac may have no browser to open the page in
+answers
+ok "the app starts the manager"
+"$aemu" --login on
+[ -e "$agents/local.android-emu.manager.plist" ] || fail "it doesn't start at login"
+ok "starting at login can be turned off and on"
 "$aemu" --uninstall --yes
-for left in "$base" "$HOME/Library/Logs/android-emu" "$agents/local.android-emu.manager.plist" "$agents/local.android-emu.adb.plist"; do
+for left in "$HOME/Applications/Android emulator manager.app" "$base" "$HOME/Library/Logs/android-emu" "$agents/local.android-emu.manager.plist" "$agents/local.android-emu.adb.plist"; do
   [ ! -e "$left" ] || fail "left behind: $left"
 done
 if security find-generic-password -s android-emu-web-ui-key >/dev/null 2>&1; then fail "the key is still in the keychain"; fi

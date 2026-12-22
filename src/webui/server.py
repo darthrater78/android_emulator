@@ -354,6 +354,24 @@ def run_update_check() -> tuple[dict[str, Any] | None, str | None, bool]:
     return data, err, False
 
 
+def new_version(data: Any) -> str | None:
+    """The newer version of this app that the last check found."""
+    app = data.get("app") if isinstance(data, dict) else None
+    return str(app["latest"]) if isinstance(app, dict) and app.get("available") and app.get("latest") else None
+
+
+def tell_this_mac(data: Any) -> None:
+    """aemu.py shows it once for each version, if Settings allows it. The page has a banner of its own."""
+    if not (version := new_version(data)):
+        return
+    try:
+        p = subprocess.run([SETUP, "--tell-update", version], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        if p.returncode != 0:
+            log(f"[updates] notification: {(p.stderr or p.stdout).strip()[:300]}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"[updates] notification: {e}")
+
+
 def updates_summary() -> dict[str, Any]:
     with updates_lock:
         if updates_state["data"] is None:
@@ -362,9 +380,19 @@ def updates_summary() -> dict[str, Any]:
         checking = updates_state["checking"]
     return {
         "available": int(data.get("available_count") or 0) if isinstance(data, dict) else 0,
+        "version": new_version(data),
         "checked_at": data.get("checked_at") if isinstance(data, dict) else None,
         "checking": checking,
     }
+
+
+def first_choice(option: str, on: bool) -> None:
+    """One of the two options beside the first password."""
+    code, out, err = setup([option, "on" if on else "off"], timeout=300)
+    if code != 0:
+        log(f"[setup] {option}: {(err or out).strip()[:300]}")
+    with lock:
+        status_cache["t"] = 0
 
 
 def update_checker_loop() -> None:
@@ -380,7 +408,8 @@ def update_checker_loop() -> None:
             data = updates_state["data"]
             last = int(data.get("checked_at") or 0) if isinstance(data, dict) else 0
         if time.time() - last >= UPDATE_INTERVAL and time.time() >= retry_at:
-            _, err, _ = run_update_check()
+            found, err, _ = run_update_check()
+            tell_this_mac(found)
             if err:
                 retry_at = time.time() + 3600   # not every five minutes
                 log(f"[updates] daily check: {err}")
@@ -657,6 +686,13 @@ def act_clone(r: Req) -> Action:
     return "job", ["--clone", n] + (["--new-name", new] if new else []), f"Clone {n}"
 
 
+def act_rename(r: Req) -> Action:
+    n, new = r.name(), r.opt_other_name("new_name")
+    if not new:
+        raise ValueError("Type the new name.")
+    return "job", ["--rename", n, "--new-name", new], f"Rename {n} to {new}"
+
+
 def act_settings(r: Req) -> Action:
     tz = str(r.data.get("tz") or "").strip()
     if not TZ_RE.match(tz):
@@ -670,6 +706,10 @@ def act_settings(r: Req) -> Action:
         if dns not in DNS_MODES:
             raise ValueError("Pick which DNS servers devices use.")
         args += ["--dns", dns]
+    if (notify := r.data.get("notify")) not in (None, ""):
+        if notify not in ("on", "off"):
+            raise ValueError("Notifications are on or off.")
+        args += ["--notify", notify]
     return "job", args + (["--restart", "all"] if r.data.get("restart") else []), "Save settings"
 
 
@@ -677,6 +717,20 @@ def act_dns(r: Req) -> Action:
     if (dns := r.data.get("dns")) not in DNS_MODES:
         raise ValueError("Pick which DNS servers devices use.")
     return "quick", ["--dns", dns], f"Force internal DNS: {'on' if dns == 'network' else 'off'}"
+
+
+def act_login(r: Req) -> Action:
+    on = r.data.get("on")
+    if not isinstance(on, bool):
+        raise ValueError("Pick on or off.")
+    return "quick", ["--login", "on" if on else "off"], f"Start the manager at login: {'on' if on else 'off'}"
+
+
+def act_shortcut(r: Req) -> Action:
+    on = r.data.get("on")
+    if not isinstance(on, bool):
+        raise ValueError("Pick on or off.")
+    return "quick", ["--shortcut", "on" if on else "off"], f"Shortcut on the Desktop: {'on' if on else 'off'}"
 
 
 def act_address(r: Req) -> Action:
@@ -723,6 +777,7 @@ ACTIONS = {
     "restore": act_restore,
     "delete-snapshot": act_delete_snapshot,
     "clone": act_clone,
+    "rename": act_rename,
     "add": act_add,
     "change": act_change,
     "reset": act_reset,
@@ -741,6 +796,8 @@ ACTIONS = {
 LOCAL_ACTIONS = {k: ACTIONS[k] for k in ("start", "stop", "restart", "keyboard", "animations", "autostart", "display", "profile", "change",
                                          "settings", "update-app", "update-sdk")} | {
     "address": act_address,
+    "login": act_login,
+    "shortcut": act_shortcut,
     "restart-manager": lambda r: ("quick", ["--restart-manager-soon"], "Restart the manager"),
 }
 
@@ -1463,12 +1520,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup_form(self, error: str = "") -> None:
         err = f'<p class="login-error" role="alert">{error}</p>' if error else ""
+        now = ((get_status()[0] or {}).get("webui") or {})   # not new after a sign-in reset
+        login = "" if now.get("login") is False else " checked"
         self.plain_page("Choose a password", f"""<form method="post" action="/setup" class="login-form">
 <p>It protects your devices on the network. You can turn on 2FA right after, under Account.</p>
 <label for="password">New password (at least 12 characters)</label>
 <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required autofocus>
 <label for="confirm">Again</label>
 <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="12" required>
+<input type="hidden" name="choices" value="1">
+<label class="check"><input type="checkbox" name="login" value="1"{login}> Start when I log in to the Mac</label>
+<label class="check"><input type="checkbox" name="desktop" value="1" checked> Put a shortcut on the Mac's Desktop</label>
+<p class="small muted">The shortcut starts it if needed, and opens settings and troubleshooting. You can change both later, on the Mac.</p>
 {err}<button class="btn btn-primary" type="submit">Set password</button></form>""")
 
     def setup_closed(self) -> None:
@@ -1487,19 +1550,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup_submit(self) -> None:
         f = self.form()
-        pw = f.get("password", "")
+        pw, wrong = f.get("password", ""), ""
         with auth_lock:
             auth = load_auth()
             if not self.setup_open(auth):
                 return self.setup_closed()
             if pw != f.get("confirm", ""):
-                return self.setup_form("The two passwords don't match.")
-            try:
-                set_password(auth, pw)
-            except ValueError as e:
-                return self.setup_form(str(e))
-            save_auth(auth)
+                wrong = "The two passwords don't match."
+            else:
+                try:
+                    set_password(auth, pw)
+                    save_auth(auth)
+                except ValueError as e:
+                    wrong = str(e)
+        if wrong:   # without the lock: the form asks for the state of things first
+            return self.setup_form(wrong)
         log(f"[auth] first password set from {self.ip()}")
+        if f.get("choices"):
+            first_choice("--login", bool(f.get("login")))   # before the page opens, whose first action could get in its way
+            # In the background: macOS may ask on the Mac whether the Desktop is allowed.
+            threading.Thread(target=first_choice, args=("--shortcut", bool(f.get("desktop"))), daemon=True).start()
         return self.redirect("/", [self.new_session(True)])
 
     def login_page(self, error: str = "", step: str | None = None) -> None:

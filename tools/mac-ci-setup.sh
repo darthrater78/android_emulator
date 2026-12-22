@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes the clean macOS VMs that CI jobs get a copy of (tools/mac-ci.py), in ~/ci-macs. Needs an Apple silicon Mac, about
-# 80 GB of disk, and downloads 17 to 20 GB from Apple for each version.
-#   bash tools/mac-ci-setup.sh 15 26        makes them, in place of earlier ones
+# 30 GB of disk and a download of 17 to 26 GB from Apple for each version.
+#   bash tools/mac-ci-setup.sh 26 27        makes them, in place of earlier ones
 #   bash tools/mac-ci-setup.sh --tools 26   only renews GitHub's runner and command line tool in an existing one
 # Nothing of this Mac is shared with a VM; its user is called "ci", because its name ends up in public logs.
 set -euo pipefail
@@ -134,7 +134,7 @@ V
 
 only_tools=false
 if [ "${1:-}" = --tools ]; then only_tools=true; shift; fi
-[ "$#" -gt 0 ] || { echo "usage: mac-ci-setup.sh [--tools] 15|26 ..." >&2; exit 1; }
+[ "$#" -gt 0 ] || { echo "usage: mac-ci-setup.sh [--tools] 26|27 ..." >&2; exit 1; }
 install_lima
 for version in "$@"; do
   name="mac$version"
