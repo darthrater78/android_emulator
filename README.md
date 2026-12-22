@@ -15,7 +15,12 @@ One installer turns a Mac with Apple silicon into a host for virtual Android pho
 
 ## Install
 
-You need a Mac with Apple silicon (M1 or later) and about 15 GB free. No admin rights, no `sudo`, nothing to build. Every version is installed and tried on fresh macOS 15 and 26 machines before it is released.
+You need a Mac with Apple silicon (M1 or later). No admin rights, no `sudo`, nothing to build.
+
+- **Disk:** about 10 GB free for the first device, most of it Android itself. Another device with the same Android version starts at about 3 GB and grows as you use it.
+- **Memory:** only running devices use it. A phone is given 3 GB, a tablet or desktop 4 GB.
+
+Every version is installed and tried on fresh macOS 15 and 26 machines before it is released.
 
 **1. Paste this into Terminal and press Return.** (Terminal is in Applications > Utilities.) It downloads the installer from the [latest release](https://github.com/darthrater78/android_emulator/releases/latest) and runs it:
 
