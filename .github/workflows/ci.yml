@@ -98,4 +98,4 @@ jobs:
           persist-credentials: false
 
       - name: Shellcheck scripts
-        run: shellcheck --severity=warning tools/*.sh src/macos/install.sh
+        run: shellcheck --severity=warning tools/*.sh src/macos/install.sh src/macos/chromebook.sh

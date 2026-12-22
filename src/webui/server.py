@@ -286,16 +286,27 @@ def run_job(args: list[str]) -> None:
     with lock:
         job.update(running=False, code=code, ended=time.time())
         status_cache["t"] = 0
-    if code == 0 and args and args[0] in ("--update-app", "--update-sdk"):
+    # Not after --update-app: this is still the old version then. The new one checks when it starts (for_this_version).
+    if code == 0 and args and args[0] in ("--update-sdk", "--upgrade", "--update-linux", "--update-chromeos"):
         threading.Thread(target=run_update_check, daemon=True).start()
 
 
 def load_updates_file() -> dict[str, Any] | None:
     try:
         raw = json.loads(UPDATES_FILE.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
+        return for_this_version(raw) if isinstance(raw, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def for_this_version(data: dict[str, Any]) -> dict[str, Any]:
+    """The last check as it applies to the manager that runs now. One made by an earlier version would still offer the
+    update that has just been installed; without its time, a new check runs at once."""
+    app, sdk = data.get("app"), data.get("sdk")
+    if not isinstance(app, dict) or app.get("current") == VERSION:
+        return data
+    return {**data, "app": {**app, "current": VERSION, "available": False, "error": None}, "checked_at": 0,
+            "available_count": int(isinstance(sdk, dict) and bool(sdk.get("available")))}
 
 
 def save_updates_file(data: dict[str, Any]) -> None:
@@ -361,7 +372,8 @@ def update_checker_loop() -> None:
     with updates_lock:
         if updates_state["data"] is None:
             updates_state["data"] = load_updates_file()
-    time.sleep(60)
+        just_updated = isinstance(updates_state["data"], dict) and not updates_state["data"].get("checked_at")
+    time.sleep(2 if just_updated else 60)
     retry_at = 0.0
     while True:
         with updates_lock:
@@ -449,14 +461,16 @@ class Req:
             raise ValueError(message)
 
     def device_options(self) -> list[str]:
-        """--data-size/--cores, for add and change."""
+        """--data-size, --cores and (Chromebooks) --memory, for add and change."""
         pairs = [("--data-size", self.opt_int("size", 2, 512, "Storage")),
-                 ("--cores", self.opt_int("cores", 1, os.cpu_count() or 1, "CPU cores"))]
+                 ("--cores", self.opt_int("cores", 1, os.cpu_count() or 1, "CPU cores")),
+                 ("--memory", self.opt_int("memory", 3, 64, "Memory"))]
         return [x for flag, value in pairs if value for x in (flag, value)]
 
 
 EXTENSION_RE = re.compile(r"^(?:https://chromewebstore\.google\.com/detail/(?:[^/?#\s]+/)?)?([a-p]{32})(?:[/?#]\S*)?\Z")
 UPDATE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?/[A-Za-z0-9._~/?=&%+-]{0,300}\Z")   # as in src/macos/aemu.py
+LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,40}\Z")   # as in src/macos/aemu.py
 STORE_UPDATES = "https://clients2.google.com/service/update2/crx"
 VERSION_RE = re.compile(r"^\d{2,3}(?:\.\d{1,2})?\Z")   # an Android API level, such as 37.2
 NET_PROFILES = ("home", "outside", "restricted", "offline")   # as in src/macos/aemu.py
@@ -512,8 +526,9 @@ def act_display(r: Req) -> Action:
     return "quick", args, f"Display {n}"
 
 
-def act_extension(r: Req) -> Action:
-    n, raw, url = r.name(), str(r.data.get("extension") or "").strip(), str(r.data.get("url") or "").strip()
+def asked_extension(r: Req) -> tuple[str, str]:
+    """(ID, update URL or nothing) from a Web Store link, an ID, or ID;update URL."""
+    raw, url = str(r.data.get("extension") or "").strip(), str(r.data.get("url") or "").strip()
     if re.match(r"[a-p]{32};", raw):   # "ID;update URL", as in Chrome's own policy
         raw, url = raw.split(";", 1)
     m = EXTENSION_RE.match(raw)
@@ -521,11 +536,43 @@ def act_extension(r: Req) -> Action:
         raise ValueError("Paste the extension's Chrome Web Store link, its 32-letter ID, or ID;update URL.")
     if url and not UPDATE_URL_RE.match(url):
         raise ValueError("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
+    return m.group(1), url
+
+
+def save_as(r: Req) -> list[str]:
+    """--save-as, when it should also go into the user's own list."""
+    label = str(r.data.get("save_as") or "").strip()
+    if label and not LABEL_RE.match(label):
+        raise ValueError("Use a name of up to 40 characters.")
+    return [f"--save-as={label}"] if label else []   # one argument, so a name can't pass for an option
+
+
+def act_forget_extension(r: Req) -> Action:
+    m = EXTENSION_RE.match(str(r.data.get("extension") or ""))
+    if not m:
+        raise ValueError("Choose an extension.")
+    return "quick", ["--forget-extension", m.group(1)], "Forget a saved extension"
+
+
+def act_book_extension(r: Req) -> Action:
+    n, (ext, url) = r.name(), asked_extension(r)
+    return "job", ["--install-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []) + save_as(r), f"Add extension to {n}"
+
+
+def act_remove_extension(r: Req) -> Action:
+    n, m = r.name(), EXTENSION_RE.match(str(r.data.get("extension") or ""))
+    if not m:
+        raise ValueError("Choose an extension.")
+    return "job", ["--remove-extension", n, "--extension-id", m.group(1)], f"Remove extension from {n}"
+
+
+def act_extension(r: Req) -> Action:
+    n, (ext, url) = r.name(), asked_extension(r)
     if r.data.get("lock"):
-        return "job", ["--lock-extension", n, "--extension-id", m.group(1)] + (["--update-url", url] if url else []), f"Lock extension on {n}"
+        return "job", ["--lock-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []) + save_as(r), f"Lock extension on {n}"
     if url and url != STORE_UPDATES:
         raise ValueError("An extension from another update URL can only be installed locked.")
-    return "job", ["--install-extension", n, "--extension-id", m.group(1)], f"Install extension on {n}"
+    return "job", ["--install-extension", n, "--extension-id", ext] + save_as(r), f"Install extension on {n}"
 
 
 def act_unlock_extension(r: Req) -> Action:
@@ -537,10 +584,12 @@ def act_unlock_extension(r: Req) -> Action:
 
 def act_add(r: Req) -> Action:
     kind = r.data.get("type")
-    if kind not in ("phone", "tablet", "desktop"):
-        raise ValueError("Pick phone, tablet or desktop.")
+    if kind not in ("phone", "tablet", "desktop", "chromebook"):
+        raise ValueError("Pick phone, tablet, desktop or chromebook.")
     new_name = r.opt_name()
     args = ["--device", kind] + (["--name", new_name] if new_name else []) + r.device_options()
+    if kind == "chromebook":
+        return "job", args, f"Add Chromebook {new_name or ''}".strip()
     if version := r.opt_version():
         args += ["--android", version]
     if r.data.get("profile") in NET_PROFILES[1:]:
@@ -640,6 +689,11 @@ def act_update_sdk(r: Req) -> Action:
     return "job", args, "Update Android SDK"
 
 
+def act_update_book(r: Req, what: str) -> Action:
+    n = r.name()
+    return "job", [f"--update-{what}", n], f"Update {'Linux' if what == 'linux' else 'ChromeOS'} on {n}"
+
+
 ACTIONS = {
     "start": lambda r: act_service(r, "start"),
     "stop": lambda r: act_service(r, "stop"),
@@ -651,6 +705,9 @@ ACTIONS = {
     "rotate": lambda r: ("quick", ["--rotate", r.name()], "Rotate"),
     "extension": act_extension,
     "unlock-extension": act_unlock_extension,
+    "book-extension": act_book_extension,
+    "remove-extension": act_remove_extension,
+    "forget-extension": act_forget_extension,
     "profile": act_profile,
     "upgrade": act_upgrade,
     "snapshot": act_snapshot,
@@ -666,6 +723,8 @@ ACTIONS = {
     "uninstall": act_uninstall,
     "update-app": lambda r: ("job", ["--update-app"], "Update manager"),
     "update-sdk": act_update_sdk,
+    "update-linux": lambda r: act_update_book(r, "linux"),
+    "update-chromeos": lambda r: act_update_book(r, "chromeos"),
 }
 # What /local may do without a sign-in: settings and troubleshooting. Nothing here deletes data or shows a screen.
 # The last two exist only there: from elsewhere, a wrong address would cut you off.
@@ -1010,7 +1069,7 @@ def relay(client: socket.socket, upstream: socket.socket, allowed: Callable[[], 
 CSP_APP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; "
            "connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; "
            "form-action 'self'; frame-ancestors 'none'")
-STATIC = {"/app.js": "app.js", "/viewer.js": "viewer.js"}
+STATIC = {"/app.js": "app.js", "/viewer.js": "viewer.js", "/chromebook.js": "chromebook.js"}
 PUBLIC = {"/app.css": ("app.css", "text/css"), "/common.js": ("common.js", "text/javascript"), "/local.js": ("local.js", "text/javascript"),
           "/lock.js": ("lock.js", "text/javascript"), "/art.svg": ("art.svg", "image/svg+xml"),
           "/font.woff2": ("font/google-sans-flex.woff2", "font/woff2")}   # hold nothing private
@@ -1245,6 +1304,10 @@ class Handler(BaseHTTPRequestHandler):
         code, out, err = setup(["--extensions", n, "--json"], timeout=60)
         return self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
 
+    def get_saved_extensions(self) -> None:
+        code, out, err = setup(["--saved-extensions", "--json"])
+        self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
+
     def get_versions(self) -> None:
         code, out, err = setup(["--android-versions", "--json"], timeout=90)
         self.send(200 if code == 0 else 502, json.loads(out) if code == 0 else {"error": (err or out).strip()})
@@ -1264,9 +1327,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, snapshot)
 
     GET_ROUTES: dict[str, Any] = {
-        "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/scrcpy-server": get_scrcpy_server,
+        "/": get_app, "/app.js": get_static, "/viewer.js": get_static, "/chromebook.js": get_static, "/scrcpy-server": get_scrcpy_server,
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs,
-        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
+        "/api/versions": get_versions, "/api/extensions": get_extensions, "/api/saved-extensions": get_saved_extensions, "/api/diagnostics": get_diagnostics, "/api/account": get_account, "/api/updates": get_updates,
     }
     LOCAL_GET_ROUTES: dict[str, Any] = {
         "/api/status": get_status, "/api/job": get_job, "/api/logs": get_logs, "/api/diagnostics": get_diagnostics, "/api/updates": get_updates,
@@ -1686,11 +1749,16 @@ once, for 15 minutes:</p><p><code>"$HOME/Library/Application Support/android-emu
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key:
             return self.send(400, {"error": "Bad request"})
-        if path != "/ws/adb":
+        name = path.removeprefix("/ws/screen/")
+        if path == "/ws/adb":
+            target = ADB_SOCKET
+        elif name != path and NAME_RE.match(name):
+            target = str(RUN_DIR / f"screen-{name}.sock")   # a Chromebook's screen
+        else:
             return self.send(404, {"error": "Not found"})
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            upstream.connect(ADB_SOCKET)
+            upstream.connect(target)
         except OSError as e:
             upstream.close()
             return self.send(502, {"error": f"Couldn't reach the devices: {e}"})

@@ -2,6 +2,25 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are dates.
 
+## [2026.12.21-3] - 2026-12-21
+
+### Added
+- **Chromebooks:** a fourth kind of device, with ChromeOS itself in your browser. It opens straight to the desktop, without a Google account, and keeps its files and settings until you reset it. It has no Play Store. See [Chromebooks](README.md#chromebooks) in the README. Needs Apple's Rosetta.
+- **Extensions on a Chromebook,** from the Chrome Web Store or from any other update URL, also while it is off.
+- **Updates for a Chromebook from the page:** its Linux packages and its ChromeOS, each when you ask. Linux security updates install by themselves.
+- **Saved extensions:** give an extension a name when you add it, and install it again with one click, on any Chromebook or Android desktop, also after a reset.
+- **Release notes on the Updates screen,** which now also says what it updates: this app, from GitHub.
+
+### Changed
+- The README starts with a comparison of the device types and their limits, and is shorter. The security details and the guide for locked extensions have their own pages.
+- "Desktop" is now called "Android desktop" when you add a device, to tell it from a Chromebook.
+
+### Fixed
+- **After an update, the page no longer offers that same update again** until you press Check now. The new version checks by itself, and open pages reload, the one on the Mac included. This works from the next update on: the version you have now still does it once more.
+
+### Security
+- **Known limit of Chromebooks: use them for testing, not for everyday browsing.** ChromeOS only comes for Intel processors, and one layer of Chrome's sandbox (seccomp) doesn't work under Rosetta, so a hostile website has one barrier less inside the Chromebook. The virtual machine still separates it from the Mac, but it can reach your home network. More under [Security architecture](SECURITY.md).
+
 ## [2026.12.21-2] - 2026-12-21
 
 ### Fixed

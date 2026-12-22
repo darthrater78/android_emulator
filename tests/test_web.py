@@ -27,7 +27,7 @@ class Manager(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(dir="/tmp")   # short: Unix socket paths are limited to ~100 characters
         d = Path(cls.tmp.name)
         fake = d / "setup"
-        fake.write_text('#!/bin/sh\n[ "$1" = --restart ] && echo "$*" >> "$(dirname "$0")/calls"\necho \'{"instances":[]}\'\n', encoding="utf-8")
+        fake.write_text('#!/bin/sh\n[ "$1" = --restart ] && echo "$*" >> "$(dirname "$0")/calls"\n[ "$1" = --check-updates ] && echo "$*" >> "$(dirname "$0")/checks"\necho \'{"instances":[]}\'\n', encoding="utf-8")
         fake.chmod(0o700)
         (d / "key").write_text(base64.b64encode(secrets.token_bytes(32)).decode(), encoding="utf-8")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=t",
@@ -142,6 +142,23 @@ class Manager(unittest.TestCase):
             left = b""
         self.assertNotIn(b"hi", left)
 
+    def test_a_chromebooks_screen_and_nothing_else(self) -> None:
+        cookie, run = self.sign_in(), Path(self.sock).parent
+        for name in ("screen-cb.sock", "other.sock"):
+            srv = socket.socket(socket.AF_UNIX)
+            self.addCleanup(srv.close)
+            self.addCleanup((run / name).unlink, missing_ok=True)
+            srv.bind(str(run / name))
+            srv.listen()
+            if name == "screen-cb.sock":
+                threading.Thread(target=lambda s=srv: s.accept()[0].sendall(b"RFB 003.008\n"), daemon=True).start()
+        up = {**self.origin, **cookie, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "x" * 16}
+        for path, want in (("/ws/screen/", 404), ("/ws/screen/../other", 404), ("/ws/screen/%2e%2e%2fother", 404), ("/ws/screen/CB", 404),
+                           ("/ws/screen/cb/x", 404), ("/ws/other", 404), ("/ws/screen/gone", 502)):
+            self.assertEqual(self.status(self.ask("GET", path, up)), want, path)
+        self.assertEqual(self.status(self.ask("GET", "/ws/screen/cb", {**up, "Origin": "https://evil.example"})), 403)
+        self.assertIn("RFB 003.008", self.ask("GET", "/ws/screen/cb", up))
+
     def test_cross_site_and_signed_out_are_refused(self) -> None:
         cookie = self.sign_in()
         js = {"Content-Type": "application/json", "X-Requested-With": "aemu"}
@@ -218,7 +235,7 @@ class Manager(unittest.TestCase):
             self.assertEqual(act({"action": action, "name": "a", "confirm": "a", "snapshot": "s", "type": "phone"}, ok), 400, action)
         self.assertEqual(act({"action": "address", "ip": "10.0.0.1;id", "port": 8443}, ok), 400)
         ws = {**self.origin, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "x" * 16}
-        for path in ("/ws/adb", "/local/ws/adb"):
+        for path in ("/ws/adb", "/ws/screen/cb", "/local/ws/adb"):
             self.assertEqual(self.status(self.ask("GET", path, ws)), 403)
 
     def test_local_page_is_shut_while_a_device_could_reach_it(self) -> None:
@@ -299,12 +316,31 @@ class Manager(unittest.TestCase):
         self.ask("POST", "/api/rescue-seen", {**self.JS, **self.origin, **cookie}, "{}")
         self.assertNotIn("Password changed", self.ask("GET", "/api/status", cookie))
 
+    def test_an_installed_update_is_no_longer_offered(self) -> None:
+        d, version = Path(self.tmp.name), "@@VERSION@@"
+        for current, want in ((version, 2), ("2026.01.01", 1)):   # checked by this version; by the one before the update
+            self.stop()
+            (d / "checks").unlink(missing_ok=True)
+            (d / "state/updates.json").write_text(json.dumps({"checked_at": int(time.time()), "available_count": 2, "sdk": {"available": True},
+                                                              "app": {"current": current, "latest": version, "available": True}}), encoding="utf-8")
+            self.start()
+            self.assertIn(f'"available": {want}', self.ask("GET", "/local/api/status", {}))
+            self.assertIn(f'"current": "{version}"', self.ask("GET", "/local/api/updates", {}))
+        for _ in range(60):   # and the new version checks again by itself
+            if (d / "checks").exists():
+                return
+            time.sleep(0.1)
+        self.fail("no new check")
+
     def test_page_input_is_checked(self) -> None:
         code = ("import importlib.util,json,sys;s=importlib.util.spec_from_file_location('s',sys.argv[1]);m=importlib.util.module_from_spec(s);"
                 "s.loader.exec_module(m)\nfor d in json.load(sys.stdin):\n try: print(json.dumps(m.build_action(d)[1]))\n except ValueError: print('refused')")
         ext = "ddkjiahejlhfcafbddmgiahcphecmpfh"
         cases = [({"action": "profile", "name": "a", "profile": "outside"}, ["--set-profile", "a", "--net-profile", "outside"]),
                  ({"action": "profile", "name": "a", "profile": "x"}, None), ({"action": "stop", "name": "a;id"}, None),
+                 ({"action": "add", "type": "chromebook", "name": "c", "size": "20", "cores": 1, "memory": "4", "android": "37", "profile": "offline"},
+                  ["--device", "chromebook", "--name", "c", "--data-size", "20", "--cores", "1", "--memory", "4"]),
+                 ({"action": "add", "type": "chromebook", "memory": "4;id"}, None), ({"action": "add", "type": "toaster"}, None),
                  ({"action": "upgrade", "name": "a", "android": "37.2"}, ["--upgrade", "a", "--android", "37.2"]), ({"action": "upgrade", "name": "a", "android": "37;id"}, None),
                  ({"action": "clone", "name": "a", "new_name": "--yes"}, None), ({"action": "restore", "name": "a", "snapshot": "s"}, None),
                  ({"action": "restore", "name": "a", "snapshot": "../b", "confirm": "a"}, None),
@@ -317,7 +353,16 @@ class Manager(unittest.TestCase):
                  ({"action": "extension", "name": "a", "extension": ext, "lock": True, "url": "https://a.example/'; reboot; '"}, None),
                  ({"action": "extension", "name": "a", "extension": ext, "lock": True, "url": "http://a.example/u.xml"}, None),
                  ({"action": "unlock-extension", "name": "a", "extension": ext}, ["--unlock-extension", "a", "--extension-id", ext]),
-                 ({"action": "unlock-extension", "name": "a", "extension": "x"}, None)]
+                 ({"action": "unlock-extension", "name": "a", "extension": "x"}, None),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/u.xml?a=b"},
+                  ["--install-extension", "a", "--extension-id", ext, "--update-url", "https://a.example/u.xml?a=b"]),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/$(id)"}, None),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "save_as": " --purge é "}, ["--install-extension", "a", "--extension-id", ext, "--save-as=--purge é"]),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "x" * 41}, None), ({"action": "book-extension", "name": "a", "extension": ext, "save_as": "a\nb"}, None),
+                 ({"action": "update-linux", "name": "a"}, ["--update-linux", "a"]), ({"action": "update-chromeos", "name": "--all"}, None),
+                 ({"action": "forget-extension", "extension": ext}, ["--forget-extension", ext]), ({"action": "forget-extension", "extension": "../x"}, None),
+                 ({"action": "remove-extension", "name": "a", "extension": ext}, ["--remove-extension", "a", "--extension-id", ext]),
+                 ({"action": "remove-extension", "name": "a", "extension": "../x"}, None)]
         out = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "src/webui/server.py")], input=json.dumps([c[0] for c in cases]),
                              capture_output=True, text=True, check=True).stdout.splitlines()
         for (data, want), got in zip(cases, out):

@@ -14,7 +14,7 @@ let viewerFailed = null;          // name of a device whose viewer that failed; 
 // changed, so the screen and the log panel don't reset on every poll.
 function viewKey(inst) {
   if (!inst) return "none";
-  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart"];
+  const f = ["name", "type", "state", "booted", "size_gb", "serial", "cores", "profile", "snapshots", "version", "keyboard_hidden", "animations_off", "autostart", "memory_gb", "chromeos", "chromeos_new", "linux_updates"];
   return JSON.stringify([f.map((k) => inst[k]), panelOpen, panelTab, busy()]);
 }
 
@@ -45,7 +45,7 @@ function renderRescueNote() {
 // Line icons, 20 x 20. Everything icon-only also has a label.
 const ICONS = {
   phone: "M6 2.5h8v15H6zM9 15h2", tablet: "M2.5 4h15v12h-15zM9 13.5h2", desktop: "M2.5 3.5h15V13h-15zM7 17h6M10 13v4",
-  add: "M10 4v12M4 10h12", back: "M13 4 6 10l7 6z", open: "M8 5l5 5-5 5", home: "M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z", recents: "M5 5h10v10H5z",
+  chromebook: "M4 4h12v9H4zM2 16h16", add: "M10 4v12M4 10h12", back: "M13 4 6 10l7 6z", open: "M8 5l5 5-5 5", home: "M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z", recents: "M5 5h10v10H5z",
 };
 function icon(name) {
   const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
@@ -86,7 +86,7 @@ const NAV = [["back", "Back"], ["home", "Home"], ["recents", "Recent apps"]];
 // Android's own buttons, in the frame under the screen of phones and tablets. A desktop has its shelf there, so its
 // buttons are in the heading.
 function navTile(inst, running) {
-  if (!running || inst.type === "desktop") return null;
+  if (!running || inst.type === "desktop" || isChromebook(inst)) return null;
   return el("div", { class: "nav-tile", role: "group", "aria-label": "Android buttons" }, NAV.map(([key, label]) =>
     el("button", { class: "btn nav-btn", type: "button", onclick: () => viewer?.handle?.press(key) }, icon(key), el("span", {}, label.split(" ")[0], label.includes(" ") ? el("span", { class: "nav-more" }, ` ${label.split(" ")[1]}`) : null))));
 }
@@ -98,10 +98,11 @@ function placeHead(inst, running, dis) {
   const [now, , text, where] = profileOf(inst);
   return el("header", { class: "place-head" },
     el("div", { class: "place-title" }, el("h2", {}, where), el("p", {}, `${inst.name} reaches ${text}.`)),
-    el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
+    isChromebook(inst) ? null : el("div", { class: "segments", role: "group", "aria-label": "Network profile" }, NET_PROFILES.map(([id, label]) =>
       btn(label, deviceAction(inst, "profile", { profile: id }), "btn segment", { disabled: dis, "aria-pressed": id === now ? "true" : "false" }))),
     el("div", { class: "tools" },
-      running ? [...(inst.type === "desktop" ? NAV.map(press) : []),
+      running && isChromebook(inst) ? [btn("Launcher", () => viewer?.handle?.press("launcher")), btn("Full screen", fullScreen)] : null,
+      running && !isChromebook(inst) ? [...(inst.type === "desktop" ? NAV.map(press) : []),
         btn(`Keyboard ${inst.keyboard_hidden ? "off" : "on"}`, deviceAction(inst, "keyboard", { show: Boolean(inst.keyboard_hidden) }), "btn",
           { "aria-pressed": inst.keyboard_hidden ? "false" : "true", title: "Android's on-screen keyboard: off whenever a device starts. Typing from your computer always works." }),
         btn("Full screen", fullScreen)] : null,
@@ -130,6 +131,10 @@ const factRow = (label, value, cls = "") => el("div", { class: "row-btn row-fact
 function controlsTab(inst, running, dis) {
   if (!running) return [el("p", { class: "muted small" }, "Start the device to use its controls.")];
   const h = () => viewer?.handle;
+  if (isChromebook(inst)) {
+    return [group("Open on the Chromebook", doRow("Launcher", () => h()?.press("launcher"), "Its apps and search")),
+      el("p", { class: "muted small" }, "Copy and paste work between this browser and the Chromebook while you use its screen.")];
+  }
   return [
     group("Screen",
       inst.type === "desktop" ? null : doRow("Rotate", deviceAction(inst, "rotate"), "Turns it a quarter, or back"),
@@ -144,6 +149,20 @@ function controlsTab(inst, running, dis) {
 
 function manageTab(inst, dis) {
   const snaps = inst.snapshots || [];
+  if (isChromebook(inst)) {
+    const n = inst.linux_updates, off = dis || inst.state !== "active", first = inst.state === "active" ? null : "Start the Chromebook to update it";
+    return [
+      group("Updates",
+        openRow("Linux updates", n ? `${n} waiting` : n === 0 ? "None" : null, () => bookUpdateDialog(inst, "linux"), { disabled: off, hint: first || "Security updates install by themselves" }),
+        openRow("ChromeOS", inst.chromeos_new ? "Update" : null, () => bookUpdateDialog(inst, "chromeos"), { disabled: off, hint: inst.chromeos_new ? `${inst.chromeos.replace("ChromeOS ", "")}, a newer tested one is out` : inst.chromeos })),
+      group("Chrome", openRow("Extensions", null, () => bookExtensionDialog(inst), { disabled: dis, hint: "Add one by its ID and update URL" })),
+      group("Hardware", openRow("Memory and cores", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores` })),
+      group("Starting",
+        switchRow("Start with this Mac", inst.autostart, deviceAction(inst, "autostart", { on: !inst.autostart }), "Off: only when you press Start")),
+      group("Start over",
+        openRow("Reset", null, () => resetDialog(inst), { disabled: dis, danger: true, hint: "Erases its files, settings and extensions" }),
+        openRow("Remove", null, () => removeDialog(inst), { disabled: dis, danger: true, hint: "Takes the Chromebook off the list" }))];
+  }
   return [
     group("Android and hardware",
       openRow("Android version", null, () => upgradeDialog(inst), { disabled: dis, hint: inst.android }),
@@ -161,9 +180,9 @@ function manageTab(inst, dis) {
 function infoTab(inst, running) {
   return [
     group("Now", factRow("State", STATE_TEXT[inst.state] || inst.state, stClass(inst.state)),
-      running ? factRow("Running since", inst.since || "–") : null, running ? factRow("Memory in use", gb(inst.mem_mb)) : null,
+      running ? factRow("Running since", inst.since || "–") : null, running && !isChromebook(inst) ? factRow("Memory in use", gb(inst.mem_mb)) : null,
       factRow("Storage in use", `${gb(inst.data_mb)} of ${inst.size_gb} GB`)),
-    group("For support", factRow("adb name", inst.serial, "mono"), openRow("Log", null, () => logDialog(inst)))];
+    group("For support", isChromebook(inst) ? factRow("System", inst.chromeos) : factRow("adb name", inst.serial, "mono"), openRow("Log", null, () => logDialog(inst)))];
 }
 
 function pickTab(id, focus) {
@@ -206,7 +225,7 @@ function screenFor(inst, running) {
   stopViewer();
   const screen = el("section", { class: "screen", id: "screen", "aria-label": `Screen of ${inst.name}` });
   if (running) { startViewer(inst, screen); return screen; }
-  const stateText = inst.state === "activating" ? "Android is starting…" : `${inst.name} is ${(STATE_TEXT[inst.state] || inst.state).toLowerCase()}.`;
+  const stateText = inst.state === "activating" ? (isChromebook(inst) ? "ChromeOS is starting. The first time it is installed, which takes a few minutes…" : "Android is starting…") : `${inst.name} is ${(STATE_TEXT[inst.state] || inst.state).toLowerCase()}.`;
   const canStart = inst.state === "inactive" || inst.state === "failed";
   screen.append(el("div", { class: "screen-msg" }, el("p", {}, stateText),
     canStart ? btn("Start", deviceAction(inst, "start"), "btn btn-primary") : null));
@@ -243,7 +262,7 @@ function renderDevice(inst) {
   if (!inst) {
     stopViewer();
     view.replaceChildren(el("div", { class: "place" }, art("shapes", "shapes"),
-      el("header", { class: "place-head" }, el("div", { class: "place-title" }, el("h2", {}, "No devices yet"), el("p", {}, "Add a phone, a tablet or a desktop to start."))),
+      el("header", { class: "place-head" }, el("div", { class: "place-title" }, el("h2", {}, "No devices yet"), el("p", {}, "Add a phone, a tablet, an Android desktop or a Chromebook to start."))),
       el("div", { class: "device-face" }, el("div", { class: "frame device-tablet" }, el("div", { class: "screen" }, el("div", { class: "screen-msg" },
         btn("Add a device", typeDialog, "btn btn-primary", { disabled: busy() }))), art("robot-home", "robot"), el("span", { class: "hand l" }), el("span", { class: "hand r" })))));
     return;
@@ -284,15 +303,24 @@ async function startViewer(inst, screen) {
   viewer = token;
   const msg = el("div", { class: "screen-msg" }, el("p", {}, "Connecting…"));
   screen.replaceChildren(msg);
+  const status = { onStatus: (t) => { if (t) msg.firstChild.textContent = t; }, onError: (e) => { if (viewer === token) videoFailed(screen, inst, e); } };
   try {
+    if (isChromebook(inst)) {
+      const { start } = await import("/chromebook.js");   // loaded when the first Chromebook is opened
+      if (viewer !== token) return;
+      const handle = await start(screen, { path: `/ws/screen/${inst.name}`, ...status });
+      if (viewer !== token) { handle.stop(); return; }
+      token.handle = handle;
+      retries = 0;
+      return;
+    }
     if (!window.AemuVideo) throw new Error("The video player didn't load.");
     const handle = await window.AemuVideo.start(screen, {
       serial: inst.serial,
       adbPath: "/ws/adb",
       serverUrl: "/scrcpy-server",
       desktop: inst.type === "desktop",
-      onStatus: (t) => { if (t) msg.firstChild.textContent = t; },
-      onError: (e) => { if (viewer === token) videoFailed(screen, inst, e); },
+      ...status,
     });
     if (viewer !== token) { handle.stop(); return; }
     token.handle = handle;
@@ -357,8 +385,9 @@ function cloneDialog(inst) {
 
 function typeDialog() {
   const kinds = [["phone", "Phone", "A Pixel-size screen, with the Play Store"], ["tablet", "Tablet", "A large touch screen, with the Play Store"],
-    ["desktop", "Desktop", "Like a Chromebook: windows, a shelf, a mouse, and Chrome with extensions"]];
-  dialog("Add a device", [el("div", { class: "choices" }, kinds.map(([type, name, text]) => el("button", { class: "device", type: "button", onclick: () => addDialog(type) },
+    ["desktop", "Android desktop", "Windows, a shelf and a mouse, with the Play Store"],
+    ["chromebook", "Chromebook", "ChromeOS itself, with its own browser and extensions. No Play Store"]];
+  dialog("Add a device", [el("div", { class: "choices" }, kinds.map(([type, name, text]) => el("button", { class: "device", type: "button", onclick: () => (type === "chromebook" ? addChromebookDialog() : addDialog(type)) },
     icon(type), el("span", { class: "device-text" }, el("strong", {}, name), el("span", { class: "small muted" }, text)))))], null, null);
 }
 
@@ -389,6 +418,18 @@ async function upgradeDialog(inst) {
   later.length ? "Upgrade" : null, (f) => doAction({ action: "upgrade", name: inst.name, android: f.get("android") }));
 }
 
+const nameField = () => field("Name", el("input", { name: "name", placeholder: "automatic", pattern: "[a-z0-9][a-z0-9\\-]{0,30}" }),
+  "Lowercase letters, digits and dashes. Leave empty for the next free name.");
+
+function addChromebookDialog() {
+  dialog("Add a Chromebook", [
+    el("p", { class: "hint" }, "Opens straight to the ChromeOS desktop, without a Google account. It keeps its files, settings and extensions between starts, until you reset it."),
+    nameField(), memoryField(4), coresField(4),
+    field("Storage (GB)", el("input", { name: "size", type: "number", min: 12, max: 512, value: 20 }), "Takes up space only as it fills. Can only be changed with a reset."),
+    el("p", { class: "hint" }, "The first Chromebook downloads ChromeOS and Linux, about 1 GB. Later ones reuse most of it."),
+  ], "Add Chromebook", (f) => doAction({ action: "add", type: "chromebook", name: f.get("name"), size: f.get("size"), cores: f.get("cores"), memory: f.get("memory") }));
+}
+
 async function addDialog(type) {
   const h = S.host || {};
   let list = [];
@@ -396,7 +437,7 @@ async function addDialog(type) {
   dialog(`Add a ${type}`, [
     type === "desktop" ? el("p", { class: "hint" }, "Google's desktop Android (preview): a shelf, resizable windows, the Play Store, and Chrome with extensions.") : null,
     list.length ? field("Android version", versionSelect(list), "Newer is better for security updates. Pick an older one if an app needs it; it can be upgraded later.") : null,
-    field("Name", el("input", { name: "name", placeholder: "automatic", pattern: "[a-z0-9][a-z0-9\\-]{0,30}" }), "Lowercase letters, digits and dashes. Leave empty for the next free name."),
+    nameField(),
     field("Android storage (GB)", el("input", { name: "size", type: "number", min: 2, max: 512, value: Math.min(6, Math.max(2, h.max_fit_gb || 6)) }),
       `About ${h.max_fit_gb ?? "?"} GB fits on the disk now. Can't be changed after the first boot.`),
     coresField(4),
@@ -406,33 +447,99 @@ async function addDialog(type) {
 
 const STORE_UPDATES = "https://clients2.google.com/service/update2/crx";
 
+function bookUpdateDialog(inst, what) {
+  const go = () => doAction({ action: `update-${what}`, name: inst.name });
+  if (what === "linux") {
+    dialog(`Linux updates on ${inst.name}`, [
+      el("p", {}, inst.linux_updates ? `${inst.linux_updates} update${inst.linux_updates === 1 ? " is" : "s are"} waiting.` : "None are waiting as far as it knows. This asks Debian again."),
+      el("p", { class: "hint" }, "Debian Linux runs underneath ChromeOS. Its security updates install by themselves once a day; this installs all others too. If there are any, the Chromebook restarts, so save your work in it first."),
+    ], inst.linux_updates ? "Update and restart" : "Check and update", go);
+    return;
+  }
+  dialog(`ChromeOS on ${inst.name}`, inst.chromeos_new ? [
+    el("p", {}, `${inst.name} has ${inst.chromeos}. ChromeOS ${inst.chromeos_new} was tested with this app.`),
+    el("p", { class: "hint" }, "Its files, settings and extensions stay. Its windows close, and opening it takes about a minute longer the first time."),
+  ] : [el("p", {}, `${inst.name} has ${inst.chromeos}, the newest one tested with this app. Newer ones come with updates of this app.`)],
+  inst.chromeos_new ? "Update ChromeOS" : null, go);
+}
+
+// The user's own list of extensions, the same for every device, each installed with one click.
+async function savedExtensions(inst, box, have) {
+  const install = (x) => async () => {
+    const other = x.url !== STORE_UPDATES, book = isChromebook(inst);
+    $("#dlg").close();   // Android takes an extension from another address only locked
+    await doAction({ action: book ? "book-extension" : "extension", name: inst.name, extension: x.id, url: other ? x.url : "", lock: other && !book });
+  };
+  try {
+    const saved = await api("/api/saved-extensions");
+    box.replaceChildren(...(saved.length ? [el("h3", {}, "Saved"), el("div", { class: "rows" }, saved.map((x) => el("div", { class: "row-btn row-fact" },
+      el("span", { class: "row-text" }, x.name, el("span", { class: "small muted" }, x.url === STORE_UPDATES ? "Chrome Web Store" : `From ${new URL(x.url).host}`)),
+      btn(have().has(x.id) ? "On this device" : "Install", install(x), "btn", { "aria-label": `Install ${x.name}`, disabled: have().has(x.id) || busy() }),
+      btn("Forget", async () => {
+        try { await api("/api/action", { action: "forget-extension", extension: x.id }); savedExtensions(inst, box, have); } catch (e) { toast(e.message); }
+      }, "btn btn-danger", { "aria-label": `Forget ${x.name}` }))))] : []));
+  } catch (e) { box.replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+const saveField = () => field("Save as (optional)", el("input", { name: "save_as", autocomplete: "off", maxlength: 40, placeholder: "for example: Our extension" }),
+  "Give it a name to keep it on this page, for your other devices and after a reset.");
+
 async function extensionDialog(inst) {
+  const saved = el("div", { class: "field" });
+  let have = new Set();
   const locked = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for locked extensions…"));
   const url = field("Update URL", el("input", { name: "url", autocomplete: "off", value: STORE_UPDATES }), "The Chrome Web Store's. Change it only for an extension that is hosted elsewhere.");
   url.hidden = true;
   const lock = el("input", { type: "checkbox", name: "lock", value: "1", onchange: () => { url.hidden = !lock.checked; } });
   dialog(`Chrome extensions on ${inst.name}`, [
-    locked,
+    locked, saved,
     field("Add one: Web Store link, ID, or ID;update URL", el("input", { name: "extension", required: true, autocomplete: "off", placeholder: "https://chromewebstore.google.com/detail/…" })),
     el("label", { class: "check" }, lock, "Lock it: Chrome installs it by itself, and it can't be removed in Chrome"),
-    url,
+    url, saveField(),
     el("p", { class: "hint" }, "Installing accepts the permissions it asks for. Takes up to a minute; leave the desktop alone meanwhile. ",
       "The first lock puts Google's Test DPC app on this device, and Chrome then says it is managed. Do that before signing in to a Google account there."),
-  ], "Install", (f) => doAction({ action: "extension", name: inst.name, extension: f.get("extension"), lock: f.get("lock") === "1", url: f.get("lock") === "1" ? f.get("url") : "" }));
+  ], "Install", (f) => doAction({ action: "extension", name: inst.name, extension: f.get("extension"), lock: f.get("lock") === "1", url: f.get("lock") === "1" ? f.get("url") : "", save_as: f.get("save_as") }));
+  savedExtensions(inst, saved, () => have);
   try {
     const list = await api(`/api/extensions?name=${encodeURIComponent(inst.name)}`);
+    have = new Set(list.map((x) => x.id));
+    savedExtensions(inst, saved, () => have);
     locked.replaceChildren(...list.map((x) => el("div", { class: "row-btn row-fact" },
       el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id), el("span", { class: "small muted" }, `Locked${x.installed ? "" : ", not installed yet"}${x.store ? "" : `, from ${x.url}`}`)),
       btn("Unlock", () => { $("#dlg").close(); doAction({ action: "unlock-extension", name: inst.name, extension: x.id }); }, "btn btn-danger", { "aria-label": `Unlock and remove ${x.id}` }))));
   } catch (e) { locked.replaceChildren(el("p", { class: "error" }, e.message)); }
 }
 
+// A Chromebook lists its extensions by itself, also while it is off, and ChromeOS installs them when it opens.
+async function bookExtensionDialog(inst) {
+  const listed = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for its extensions…")), up = inst.state === "active", saved = el("div", { class: "field" });
+  let have = new Set();
+  dialog(`Extensions on ${inst.name}`, [
+    listed, saved,
+    field("Add one: Web Store link, ID, or ID;update URL", el("input", { name: "extension", required: true, autocomplete: "off", placeholder: "https://chromewebstore.google.com/detail/…" })),
+    field("Update URL", el("input", { name: "url", autocomplete: "off", placeholder: STORE_UPDATES }), "Leave empty for the Chrome Web Store. Fill it in for an extension that is hosted elsewhere."),
+    saveField(),
+    el("p", { class: "hint" }, up ? "Adding or removing one closes the Chromebook's windows and opens ChromeOS again. " : "It is installed when the Chromebook starts. ",
+      "Adding accepts the permissions it asks for. Remove it here too, not in ChromeOS: once removed there, it only comes back after a reset."),
+  ], "Add", (f) => doAction({ action: "book-extension", name: inst.name, extension: f.get("extension"), url: f.get("url"), save_as: f.get("save_as") }));
+  savedExtensions(inst, saved, () => have);
+  try {
+    const list = await api(`/api/extensions?name=${encodeURIComponent(inst.name)}`);
+    have = new Set(list.map((x) => x.id));
+    savedExtensions(inst, saved, () => have);
+    listed.replaceChildren(...list.map((x) => el("div", { class: "row-btn row-fact" },
+      el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id),
+        el("span", { class: "small muted" }, `${x.installed ? "Installed" : up ? "Not installed yet" : "Installed at the next start"}${x.store ? "" : `, from ${x.url}`}`)),
+      btn("Remove", () => { $("#dlg").close(); doAction({ action: "remove-extension", name: inst.name, extension: x.id }); }, "btn btn-danger", { "aria-label": `Remove ${x.id}` }))));
+  } catch (e) { listed.replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+
 function resetDialog(inst) {
-  dialog(`Factory reset ${inst.name}`, [
-    el("p", {}, "Deletes its apps, Google sign-in and settings, then boots it fresh with the same name."),
-    field("Android storage (GB)", el("input", { name: "size", type: "number", min: 2, max: 512, value: inst.size_gb })),
+  const book = isChromebook(inst);
+  dialog(`${book ? "Reset" : "Factory reset"} ${inst.name}`, [
+    el("p", {}, book ? "Erases its files, settings and extensions, and installs ChromeOS again under the same name." : "Deletes its apps, Google sign-in and settings, then boots it fresh with the same name."),
+    field(book ? "Storage (GB)" : "Android storage (GB)", el("input", { name: "size", type: "number", min: book ? 12 : 2, max: 512, value: inst.size_gb })),
     field(`Type ${inst.name} to confirm`, el("input", { name: "confirm", autocomplete: "off", required: true })),
-  ], "Factory reset", (f) => {
+  ], book ? "Reset" : "Factory reset", (f) => {
     if (f.get("confirm") !== inst.name) throw new Error(`Type ${inst.name} exactly.`);
     return doAction({ action: "reset", name: inst.name, size: f.get("size"), confirm: f.get("confirm") });
   }, { danger: true });
@@ -442,7 +549,7 @@ function removeDialog(inst) {
   const purge = el("input", { type: "checkbox", name: "purge", value: "1" });
   dialog(`Remove ${inst.name}`, [
     el("p", {}, "Stops the device and removes it from the list. Its data folder is kept unless you tick the box."),
-    el("label", { class: "check" }, purge, "Also delete its data (apps, Google sign-in)"),
+    el("label", { class: "check" }, purge, isChromebook(inst) ? "Also delete its data (files, settings, extensions)" : "Also delete its data (apps, Google sign-in)"),
     field(`Type ${inst.name} to confirm deleting data`, el("input", { name: "confirm", autocomplete: "off" }), "Only needed when deleting data."),
   ], "Remove", (f) => {
     const p = f.get("purge") === "1";

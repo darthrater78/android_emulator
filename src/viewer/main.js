@@ -18,17 +18,12 @@ import {
   WebGLVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import { MaybeConsumable, PushReadableStream } from "@yume-chan/stream-extra";
+import { wsUrl } from "./common.js";
 import { attachClipboard, attachKeyInput, attachPointerInput, sendKey } from "./input.js";
 
 export const SCRCPY_VERSION = "3.3.3";
 
 // One WebSocket per adb server connection (the adb protocol opens one per service).
-function wsUrl(path) {
-  const u = new URL(path, location.href);
-  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
-  return u.href;
-}
-
 class WebSocketConnector {
   constructor(path) {
     this.path = path;

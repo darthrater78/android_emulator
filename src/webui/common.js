@@ -64,7 +64,9 @@ const CREDIT = "The Android robot is reproduced or modified from work created an
 // ---------------------------------------------------------------- status
 async function refresh() {
   try {
-    S = await api("/api/status");
+    const now = await api("/api/status"), before = S?.manager?.version;
+    if (before && now.manager?.version !== before) { location.reload(); return; }   // the app was updated: this page is the old one
+    S = now;
     $("#offline").hidden = true;
   } catch (e) {
     $("#offline").hidden = false;
@@ -234,14 +236,23 @@ const NET_PROFILES = [
 ];
 const profileOf = (i) => NET_PROFILES.find(([id]) => id === i.profile) || NET_PROFILES[0];
 
-// CPU cores Android gets: 1 up to this Mac's cores. Takes effect when the device (re)starts.
+// CPU cores a device gets: 1 up to this Mac's cores. Takes effect when the device (re)starts.
 function coresField(cur) {
   const max = Math.max(1, (S.host || {}).cores || 4);
   return field("CPU cores", el("input", { name: "cores", type: "number", min: 1, max, value: Math.min(max, cur || 4) }),
-    `Of this Mac's ${max}. More cores help when Android is busy; devices running together share them.`);
+    `Of this Mac's ${max}. More cores help when the device is busy; devices running together share them.`);
 }
 
+const isChromebook = (i) => i?.type === "chromebook";
+const memoryField = (cur) => field("Memory (GB)", el("input", { name: "memory", type: "number", min: 3, max: 64, value: cur || 4 }), "4 is enough for a browser with a few tabs.");
+
 function editDialog(inst) {
+  if (isChromebook(inst)) {
+    dialog(`Memory and cores of ${inst.name}`, [memoryField(inst.memory_gb), coresField(inst.cores),
+      el("p", { class: "hint" }, `Storage stays ${inst.size_gb} GB: it can only change with a reset. Saving restarts the Chromebook if it is running.`)],
+    "Save", (f) => doAction({ action: "change", name: inst.name, memory: f.get("memory"), cores: f.get("cores") }));
+    return;
+  }
   dialog(`Edit ${inst.name}`, [
     inst.booted ? el("p", { class: "hint" }, `Storage stays ${inst.size_gb} GB: it can only change with a factory reset.`)
       : field("Android storage (GB)", el("input", { name: "size", type: "number", min: 2, max: 512, value: inst.size_gb })),
@@ -297,22 +308,60 @@ function fmtChecked(ts) {
   return hrs < 48 ? `Checked ${hrs} h ago` : `Checked ${new Date(ts * 1000).toLocaleDateString()}`;
 }
 
+// Release notes from GitHub, as page elements: headings, lists, **bold**, `code` and links. Only text goes in, never HTML,
+// and a link has to be https; anything else stays as it was written.
+function noteText(text) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/).filter(Boolean).map((part) => {
+    if (part.startsWith("**") && part.length > 4) return el("strong", {}, noteText(part.slice(2, -2)));
+    if (part.startsWith("`") && part.length > 2) return el("code", {}, part.slice(1, -1));
+    const link = /^\[([^\]]+)\]\((.+)\)$/.exec(part);
+    if (!link) return part;
+    return link[2].startsWith("https://") ? el("a", { href: link[2], target: "_blank", rel: "noopener noreferrer" }, link[1]) : link[1];
+  });
+}
+
+function releaseNotes(markdown) {
+  const out = [];
+  let list = null, last = null;      // the open list, and the lines of the open paragraph or list item
+  const close = () => { if (last) last.node.append(...noteText(last.lines.join(" ")).flat()); last = null; };
+  for (const raw of markdown.split(/\r?\n/)) {
+    const line = raw.trim(), head = /^#{1,6}\s+(.+)$/.exec(line), item = /^[-*]\s+(.+)$/.exec(line);
+    if (!line) { close(); list = null; continue; }
+    if (head) { close(); list = null; out.push(el("h4", {}, noteText(head[1]))); continue; }
+    if (item) {
+      close();
+      if (!list) out.push(list = el("ul", {}));
+      last = { node: el("li", {}), lines: [item[1]] };
+      list.append(last.node);
+      continue;
+    }
+    if (!last) { last = { node: el("p", {}), lines: [] }; out.push(last.node); }
+    last.lines.push(line);
+  }
+  close();
+  return out;
+}
+
 function updateAppCard(app) {
-  const link = safeGithubUrl(app.url);
+  const link = safeGithubUrl(app.url), repo = safeGithubUrl((S?.manager || {}).repo);
   const status = app.available
     ? el("span", { class: "mono small st-busy" }, `v${app.current} -> v${app.latest}`)
     : app.error
       ? el("span", { class: "small muted" }, `v${app.current} · ${app.error}`)
       : el("span", { class: "mono small st-active" }, `v${app.current} · up to date`);
-  const apply = btn("Update manager…", () => dialog("Update manager", [
-    el("p", {}, `Downloads v${app.latest} from GitHub, verifies its SHA-256 checksum, and updates the manager.`),
-    el("p", { class: "hint" }, "The manager reconnects briefly. Running devices keep running."),
-  ], "Update manager", () => doAction({ action: "update-app" })), "btn");
+  const apply = btn("Update this app…", () => dialog("Update this app", [
+    el("p", {}, `Downloads v${app.latest} from GitHub, checks it against the release's SHA-256 list, and installs it on the Mac.`),
+    el("p", { class: "hint" }, "This page reconnects in a moment. Running devices keep running."),
+  ], "Update this app", () => doAction({ action: "update-app" })), "btn");
   apply.disabled = !app.available || busy();
   return el("div", { class: "update-card" },
-    el("div", { class: "update-head" }, el("strong", {}, "Manager"), apply),
+    el("div", { class: "update-head" }, el("strong", {}, "Android emulator manager"), apply),
+    el("p", { class: "small muted" }, "This app: the web page you are on and the program behind it. It comes from ",
+      repo ? el("a", { href: repo, target: "_blank", rel: "noopener" }, `GitHub, ${new URL(repo).pathname.slice(1)}`) : "GitHub", "."),
     status,
-    link ? el("p", { class: "small" }, el("a", { href: link, target: "_blank", rel: "noopener" }, `Release notes v${app.latest}`)) : null);
+    app.notes ? el("section", { class: "notes", tabindex: "0", "aria-label": `Release notes of v${app.latest}` },
+      el("h3", {}, `What's ${app.available ? "new " : ""}in v${app.latest}`), ...releaseNotes(app.notes)) : null,
+    link ? el("p", { class: "small" }, el("a", { href: link, target: "_blank", rel: "noopener" }, `v${app.latest} on GitHub`)) : null);
 }
 
 function updateSdkCard(sdk, newer) {
@@ -331,6 +380,15 @@ function updateSdkCard(sdk, newer) {
     body,
     newer.length ? el("ul", { class: "list" }, newer.map((x) => el("li", { class: "small" }, `${x.device} has ${x.has}; ${x.newest} is out. Upgrade it from its details.`))) : null,
     sdk.available ? el("label", { class: "check" }, restart, "Restart running devices after update") : null);
+}
+
+function updateBooksCard(books) {
+  return el("div", { class: "update-card" }, el("div", { class: "update-head" }, el("strong", {}, "Chromebooks")),
+    el("ul", { class: "list" }, books.map((x) => {
+      const waiting = [x.chromeos_new ? `ChromeOS ${x.chromeos_new} is out` : "", x.linux_updates ? `${x.linux_updates} Linux update${x.linux_updates === 1 ? "" : "s"} waiting` : ""].filter(Boolean);
+      return el("li", { class: "small" }, `${x.device} has ${x.chromeos}. `, waiting.length ? el("span", { class: "st-busy" }, `${waiting.join(", ")}. `) : "Up to date.",
+        waiting.length ? "Update it from its details, under Manage." : "");
+    })));
 }
 
 async function updatesDialog(res) {
@@ -354,7 +412,7 @@ async function updatesDialog(res) {
   });
   checkBtn.disabled = Boolean(state.checking);
   const cards = d
-    ? [updateAppCard(d.app || {}), updateSdkCard(d.sdk || {}, d.newer_android || [])]
+    ? [updateAppCard(d.app || {}), updateSdkCard(d.sdk || {}, d.newer_android || []), (d.chromebooks || []).length ? updateBooksCard(d.chromebooks) : null]
     : [el("p", { class: "hint" }, state.error || "No update check has finished yet. Select Check now to check GitHub and Google.")];
   dialog("Updates", [
     el("div", { class: "update-head" }, el("span", { class: "small muted" }, fmtChecked(d?.checked_at)), checkBtn),
