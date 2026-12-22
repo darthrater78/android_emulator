@@ -66,10 +66,22 @@ for _ in $(seq 60); do [ -S "$sock" ] && break; sleep 0.5; done
 export DISPLAY=:1 XDG_RUNTIME_DIR=/run/aemu/session
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 xset s off -dpms
+browser=
+# Stopping: lets ChromeOS save its session and quit by itself, while its screen is still there.
+finish() {
+  trap - TERM
+  if [ -n "$browser" ] && kill "$browser" 2>/dev/null; then
+    for _ in $(seq 100); do kill -0 "$browser" 2>/dev/null || break; sleep 0.1; done
+  fi
+  exit 0
+}
+trap finish TERM
 while kill -0 "$screen" 2>/dev/null; do
   # Without sync and Google sign-in, ChromeOS opens straight to the desktop of its placeholder user.
   /opt/chromeos/chrome-chromeos/chrome --ash-host-window-bounds=0+0-"$size" --user-data-dir="$HOME/chromeos" \
-    --use-system-clipboard --disable-sync --disable-gaia-services --no-first-run >/dev/null 2>&1 </dev/null
+    --use-system-clipboard --disable-sync --disable-gaia-services --no-first-run >/dev/null 2>&1 </dev/null &
+  browser=$!
+  wait "$browser"
   sleep 2
 done
 exit 1
@@ -90,6 +102,8 @@ RuntimeDirectoryMode=0750
 ExecStart=/usr/local/bin/aemu-chromebook
 Restart=always
 RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 PrivateTmp=yes

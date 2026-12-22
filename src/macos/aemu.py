@@ -1012,6 +1012,80 @@ def set_up_vm(d: dict[str, Any]) -> None:
         raise Fail(f"Setting up ChromeOS failed: {p.stderr.strip()[-800:]}")
 
 
+EXTENSION_DIR = "/usr/share/chromium/extensions"   # ChromeOS installs what is listed here by itself, when it opens
+
+
+def chromebook_extensions(d: dict[str, Any]) -> dict[str, str]:
+    """ID -> update URL, checked again: they go into a root shell in the VM."""
+    noted = d.get("extensions")
+    return {e: u for e, u in noted.items() if EXTENSION_RE.match(e) and UPDATE_URL_RE.match(str(u))} if isinstance(noted, dict) else {}
+
+
+def apply_extensions(d: dict[str, Any]) -> bool:
+    """Lists the extensions in the VM, and reopens ChromeOS if that changed anything. Returns whether it did."""
+    files = "".join(f"printf '%s' '{json.dumps({'external_update_url': u, 'user_type': ['unmanaged', 'managed']})}' > \"$new/{e}.json\"\n"
+                    for e, u in chromebook_extensions(d).items())
+    script = (f"set -e; umask 022; mkdir -p {EXTENSION_DIR}; new=$(mktemp -d); chmod 755 \"$new\"\n{files}"
+              f"if diff -r \"$new\" {EXTENSION_DIR} >/dev/null; then rm -r \"$new\"; exit; fi\n"
+              f"rm -r {EXTENSION_DIR}; mv \"$new\" {EXTENSION_DIR}; systemctl restart aemu-chromebook; echo changed\n")
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as f:
+        f.write(script)
+        f.seek(0)
+        p = in_vm(d, ["sudo", "bash", "-s"], stdin=f)
+    if p.returncode != 0:
+        raise Fail(f"Couldn't set the Chromebook's extensions: {p.stderr.strip()[-300:]}")
+    return "changed" in p.stdout
+
+
+def chromeos_has(d: dict[str, Any], ext: str) -> bool:
+    return vm_answers(d, ("sudo", "sh", "-c", f"ls -d /home/chronos/chromeos/*/Extensions/{ext}/*"))
+
+
+def change_extensions(name: str, change: Any) -> dict[str, Any]:
+    """Saves the changed list. A running Chromebook gets it at once, a stopped one at its next start."""
+    devs = devices()
+    d = next((x for x in devs if x["name"] == name), None)
+    if d is None or not is_chromebook(d):
+        raise Fail(f"{name} isn't a Chromebook.")
+    d["extensions"] = change(chromebook_extensions(d))
+    save_devices(devs)
+    if device_state(d) == "active":
+        apply_extensions(d)
+        wait_for(lambda: chromeos_is_up(d), threading.Event(), 60, "ChromeOS")
+    return d
+
+
+def add_chromebook_extension(name: str, ext: str, url: str | None) -> None:
+    url = url or STORE_UPDATES
+    if not EXTENSION_RE.match(ext):
+        raise Fail("That isn't a Chrome extension ID (32 letters, a to p).")
+    if not UPDATE_URL_RE.match(url):
+        raise Fail("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
+    with Lock():
+        d = change_extensions(name, lambda have: {**have, ext: url})
+        if device_state(d) != "active":
+            say(f"{name} installs {ext} at its next start.")
+            return
+        say("ChromeOS was reopened. Waiting for it to install the extension...")
+        end = time.monotonic() + 60
+        while not chromeos_has(d, ext):
+            if time.monotonic() > end:
+                raise Fail("ChromeOS hasn't installed it after a minute. Check the ID and the update URL. If it was removed inside ChromeOS before, "
+                           "ChromeOS doesn't install it again until you reset the Chromebook.")
+            time.sleep(2)
+    say(f"Installed on {name}: {ext}.")
+
+
+def cmd_remove_extension(name: str, ext: str) -> None:
+    def without(have: dict[str, str]) -> dict[str, str]:
+        if have.pop(ext, None) is None:
+            raise Fail(f"{ext} isn't on the list of {name}.")
+        return have
+    with Lock():
+        change_extensions(name, without)
+    say(f"Removed {ext} from {name}.")
+
+
 def screen_answers(name: str) -> bool:
     """Whether the virtual screen greets us through the socket, as any VNC server does."""
     try:
@@ -1039,6 +1113,7 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
         if not asked.is_set():
             set_up_vm(d)
             say("[android-emu] opening ChromeOS")
+            apply_extensions(d)
             wait_for(lambda: chromeos_is_up(d), asked, 300, "ChromeOS")
         if not asked.is_set():
             write_json(RUN / f"{d['name']}.json", {**info, "ready": True})
@@ -1555,6 +1630,7 @@ def remember(name: str, key: str, value: bool) -> None:
 def forget_settings(d: dict[str, Any]) -> None:
     """After its data was replaced: what the page shows starts from Android's defaults again."""
     d.pop("animations_off", None)
+    d.pop("extensions", None)
 
 
 def cmd_keyboard(name: str, show: bool) -> None:
@@ -1766,12 +1842,21 @@ def cmd_unlock_extension(name: str, ext: str) -> None:
 
 
 def cmd_extensions(name: str, as_json: bool) -> None:
+    if is_chromebook(d := find_device(name)):
+        up = device_state(d) == "active"
+        listed = [{"id": e, "url": u, "store": u == STORE_UPDATES, "installed": up and chromeos_has(d, e)} for e, u in chromebook_extensions(d).items()]
+        print(json.dumps(listed) if as_json else "\n".join(f"{x['id']}  {x['url']}" for x in listed) or "No extensions.")
+        return
     d, user = desktop_user(name)
     found = [{"id": ext, "url": url, "store": url == STORE_UPDATES, "installed": chrome_has(d, user, ext)} for ext, url in locked_extensions(d, user).items()]
     print(json.dumps(found) if as_json else "\n".join(f"{x['id']}  {x['url']}" for x in found) or "No locked extensions.")
 
 
-def cmd_extension(name: str, ext: str) -> None:
+def cmd_extension(name: str, ext: str, url: str | None = None) -> None:
+    if is_chromebook(find_device(name)):
+        return add_chromebook_extension(name, ext, url)
+    if url and url != STORE_UPDATES:
+        raise Fail("On Android, an extension from another update URL can only be installed locked: --lock-extension.")
     if not EXTENSION_RE.match(ext):
         raise Fail("That isn't a Chrome Web Store extension ID (32 letters, a to p).")
     d, _ = desktop_user(name)
@@ -2306,7 +2391,7 @@ def parser() -> argparse.ArgumentParser:
     add("--cleanup", action="store_true"), add("--uninstall", action="store_true")
     add("--keyboard-on"), add("--keyboard-off"), add("--animations-on"), add("--animations-off")
     add("--rotate", metavar="NAME"), add("--display"), add("--display-density"), add("--display-size")
-    add("--install-extension", metavar="NAME"), add("--extension-id", default="")
+    add("--remove-extension", metavar="NAME", help="with --extension-id, for a Chromebook"), add("--install-extension", metavar="NAME"), add("--extension-id", default="")
     add("--lock-extension", metavar="NAME", help="with --extension-id, and --update-url if it isn't in the Web Store")
     add("--unlock-extension", metavar="NAME"), add("--extensions", metavar="NAME"), add("--update-url")
     add("--autostart-on", metavar="NAME", help="start this device when you log in to the Mac"), add("--autostart-off", metavar="NAME")
@@ -2329,7 +2414,7 @@ def need_yes(a: argparse.Namespace, what: str) -> None:
 
 # Options that name a device and only make sense for Android.
 ANDROID_ONLY = ("keyboard_on", "keyboard_off", "animations_on", "animations_off", "rotate", "display", "lock_extension", "unlock_extension",
-                "extensions", "install_extension", "set_profile", "upgrade", "snapshot", "restore", "delete_snapshot", "clone")
+                "set_profile", "upgrade", "snapshot", "restore", "delete_snapshot", "clone")
 
 
 def dispatch(a: argparse.Namespace) -> int:
@@ -2353,7 +2438,8 @@ def dispatch(a: argparse.Namespace) -> int:
         (a.lock_extension, lambda: cmd_lock_extension(a.lock_extension, a.extension_id, a.update_url)),
         (a.unlock_extension, lambda: cmd_unlock_extension(a.unlock_extension, a.extension_id)),
         (a.extensions, lambda: cmd_extensions(a.extensions, a.json)),
-        (a.install_extension, lambda: cmd_extension(a.install_extension, a.extension_id)),
+        (a.install_extension, lambda: cmd_extension(a.install_extension, a.extension_id, a.update_url)),
+        (a.remove_extension, lambda: cmd_remove_extension(a.remove_extension, a.extension_id)),
         (a.set_address, lambda: cmd_address(a.web_ui_ip, a.web_ui_port)),
         (a.restart_manager, lambda: cmd_restart_manager(a.delay)),
         (a.restart_manager_soon, restart_manager_later),

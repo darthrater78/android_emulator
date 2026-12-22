@@ -161,13 +161,42 @@ class Backend(unittest.TestCase):
         up = iter([False, False, True])   # the screen answers from the start, ChromeOS only the third time
         answers = lambda d, cmd=("true",): True if cmd == ("true",) else next(up)
         with mock.patch.object(self.m, "screen_answers", return_value=True), mock.patch.object(self.m, "vm_answers", answers), \
-                mock.patch.object(self.m, "set_up_vm"), mock.patch.object(asked, "wait", return_value=False) as waited:
+                mock.patch.object(self.m, "set_up_vm"), mock.patch.object(self.m, "apply_extensions"), mock.patch.object(asked, "wait", return_value=False) as waited:
             self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
             self.assertEqual(waited.call_count, 2)
             self.assertTrue(self.m.read_json(self.m.RUN / "book.json", {})["ready"])
             self.m.set_up_vm.side_effect = self.m.Fail("no network")
             self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
         self.assertTrue(asked.is_set() and failed.is_set())   # the runner then stops the VM and reports a failure
+
+    def test_chromebook_extensions(self) -> None:
+        ext, url = "ddkjiahejlhfcafbddmgiahcphecmpfh", "https://a.example/u.xml?a=b%20c&d=e"
+        self.chromebook()
+        self.m.cmd_extension("book", ext, url)   # it is off: kept for its next start
+        d = self.m.find_device("book")
+        self.assertEqual(d["extensions"], {ext: url})
+        self.assertNotIn("a.example", json.dumps(self.m.status_json()))   # the page gets the address only in the dialog
+        bad = {**d, "extensions": {ext: url, "../x": url, "b" * 32: "https://a/$(id)"}}
+        self.assertEqual(self.m.chromebook_extensions(bad), {ext: url})
+        root, sent = self.base / "extensions", []
+
+        def in_vm(d: Any, cmd: list[str], timeout: int = 0, stdin: Any = None) -> Any:   # really runs it, in a folder here
+            script = stdin.read().replace("systemctl", "true ")
+            sent.append(script)
+            return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True)
+        with mock.patch.object(self.m, "EXTENSION_DIR", str(root)), mock.patch.object(self.m, "in_vm", in_vm):
+            self.assertTrue(self.m.apply_extensions(bad))
+            self.assertEqual([p.name for p in root.iterdir()], [f"{ext}.json"])
+            self.assertEqual(json.loads((root / f"{ext}.json").read_text(encoding="utf-8"))["external_update_url"], url)
+            self.assertFalse(self.m.apply_extensions(bad))   # nothing changed: ChromeOS isn't reopened
+            self.m.cmd_remove_extension("book", ext)
+            self.assertTrue(self.m.apply_extensions(self.m.find_device("book")))
+            self.assertEqual(list(root.iterdir()), [])
+        for args in (("book", "x" * 32), ("book", ext, "http://a.example/u.xml"), ("phone-1", ext, url)):
+            with self.assertRaises(self.m.Fail):
+                self.m.cmd_extension(*args)
+        with self.assertRaisesRegex(self.m.Fail, "isn't on the list"):
+            self.m.cmd_remove_extension("book", ext)
 
     def test_chromebook_refuses_what_only_android_has(self) -> None:
         self.chromebook()

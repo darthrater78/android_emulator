@@ -525,8 +525,9 @@ def act_display(r: Req) -> Action:
     return "quick", args, f"Display {n}"
 
 
-def act_extension(r: Req) -> Action:
-    n, raw, url = r.name(), str(r.data.get("extension") or "").strip(), str(r.data.get("url") or "").strip()
+def asked_extension(r: Req) -> tuple[str, str]:
+    """(ID, update URL or nothing) from a Web Store link, an ID, or ID;update URL."""
+    raw, url = str(r.data.get("extension") or "").strip(), str(r.data.get("url") or "").strip()
     if re.match(r"[a-p]{32};", raw):   # "ID;update URL", as in Chrome's own policy
         raw, url = raw.split(";", 1)
     m = EXTENSION_RE.match(raw)
@@ -534,11 +535,28 @@ def act_extension(r: Req) -> Action:
         raise ValueError("Paste the extension's Chrome Web Store link, its 32-letter ID, or ID;update URL.")
     if url and not UPDATE_URL_RE.match(url):
         raise ValueError("The update URL has to start with https:// and can't have spaces, quotes or semicolons.")
+    return m.group(1), url
+
+
+def act_book_extension(r: Req) -> Action:
+    n, (ext, url) = r.name(), asked_extension(r)
+    return "job", ["--install-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []), f"Add extension to {n}"
+
+
+def act_remove_extension(r: Req) -> Action:
+    n, m = r.name(), EXTENSION_RE.match(str(r.data.get("extension") or ""))
+    if not m:
+        raise ValueError("Choose an extension.")
+    return "job", ["--remove-extension", n, "--extension-id", m.group(1)], f"Remove extension from {n}"
+
+
+def act_extension(r: Req) -> Action:
+    n, (ext, url) = r.name(), asked_extension(r)
     if r.data.get("lock"):
-        return "job", ["--lock-extension", n, "--extension-id", m.group(1)] + (["--update-url", url] if url else []), f"Lock extension on {n}"
+        return "job", ["--lock-extension", n, "--extension-id", ext] + (["--update-url", url] if url else []), f"Lock extension on {n}"
     if url and url != STORE_UPDATES:
         raise ValueError("An extension from another update URL can only be installed locked.")
-    return "job", ["--install-extension", n, "--extension-id", m.group(1)], f"Install extension on {n}"
+    return "job", ["--install-extension", n, "--extension-id", ext], f"Install extension on {n}"
 
 
 def act_unlock_extension(r: Req) -> Action:
@@ -666,6 +684,8 @@ ACTIONS = {
     "rotate": lambda r: ("quick", ["--rotate", r.name()], "Rotate"),
     "extension": act_extension,
     "unlock-extension": act_unlock_extension,
+    "book-extension": act_book_extension,
+    "remove-extension": act_remove_extension,
     "profile": act_profile,
     "upgrade": act_upgrade,
     "snapshot": act_snapshot,

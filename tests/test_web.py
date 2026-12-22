@@ -353,7 +353,12 @@ class Manager(unittest.TestCase):
                  ({"action": "extension", "name": "a", "extension": ext, "lock": True, "url": "https://a.example/'; reboot; '"}, None),
                  ({"action": "extension", "name": "a", "extension": ext, "lock": True, "url": "http://a.example/u.xml"}, None),
                  ({"action": "unlock-extension", "name": "a", "extension": ext}, ["--unlock-extension", "a", "--extension-id", ext]),
-                 ({"action": "unlock-extension", "name": "a", "extension": "x"}, None)]
+                 ({"action": "unlock-extension", "name": "a", "extension": "x"}, None),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/u.xml?a=b"},
+                  ["--install-extension", "a", "--extension-id", ext, "--update-url", "https://a.example/u.xml?a=b"]),
+                 ({"action": "book-extension", "name": "a", "extension": ext, "url": "https://a.example/$(id)"}, None),
+                 ({"action": "remove-extension", "name": "a", "extension": ext}, ["--remove-extension", "a", "--extension-id", ext]),
+                 ({"action": "remove-extension", "name": "a", "extension": "../x"}, None)]
         out = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "src/webui/server.py")], input=json.dumps([c[0] for c in cases]),
                              capture_output=True, text=True, check=True).stdout.splitlines()
         for (data, want), got in zip(cases, out):

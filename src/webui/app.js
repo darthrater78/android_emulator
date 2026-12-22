@@ -151,6 +151,7 @@ function manageTab(inst, dis) {
   const snaps = inst.snapshots || [];
   if (isChromebook(inst)) {
     return [
+      group("Chrome", openRow("Extensions", null, () => bookExtensionDialog(inst), { disabled: dis, hint: "Add one by its ID and update URL" })),
       group("Hardware", openRow("Memory and cores", null, () => editDialog(inst), { disabled: dis, hint: `${inst.memory_gb} GB, ${inst.cores ?? 4} cores` })),
       group("Starting",
         switchRow("Start with this Mac", inst.autostart, deviceAction(inst, "autostart", { on: !inst.autostart }), "Off: only when you press Start")),
@@ -461,6 +462,25 @@ async function extensionDialog(inst) {
       el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id), el("span", { class: "small muted" }, `Locked${x.installed ? "" : ", not installed yet"}${x.store ? "" : `, from ${x.url}`}`)),
       btn("Unlock", () => { $("#dlg").close(); doAction({ action: "unlock-extension", name: inst.name, extension: x.id }); }, "btn btn-danger", { "aria-label": `Unlock and remove ${x.id}` }))));
   } catch (e) { locked.replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+
+// A Chromebook lists its extensions by itself, also while it is off, and ChromeOS installs them when it opens.
+async function bookExtensionDialog(inst) {
+  const listed = el("div", { class: "rows" }, el("p", { class: "hint" }, "Looking for its extensions…")), up = inst.state === "active";
+  dialog(`Extensions on ${inst.name}`, [
+    listed,
+    field("Add one: Web Store link, ID, or ID;update URL", el("input", { name: "extension", required: true, autocomplete: "off", placeholder: "https://chromewebstore.google.com/detail/…" })),
+    field("Update URL", el("input", { name: "url", autocomplete: "off", placeholder: STORE_UPDATES }), "Leave empty for the Chrome Web Store. Fill it in for an extension that is hosted elsewhere."),
+    el("p", { class: "hint" }, up ? "Adding or removing one closes the Chromebook's windows and opens ChromeOS again. " : "It is installed when the Chromebook starts. ",
+      "Adding accepts the permissions it asks for. Remove it here too, not in ChromeOS: once removed there, it only comes back after a reset."),
+  ], "Add", (f) => doAction({ action: "book-extension", name: inst.name, extension: f.get("extension"), url: f.get("url") }));
+  try {
+    const list = await api(`/api/extensions?name=${encodeURIComponent(inst.name)}`);
+    listed.replaceChildren(...list.map((x) => el("div", { class: "row-btn row-fact" },
+      el("span", { class: "row-text" }, el("span", { class: "mono small" }, x.id),
+        el("span", { class: "small muted" }, `${x.installed ? "Installed" : up ? "Not installed yet" : "Installed at the next start"}${x.store ? "" : `, from ${x.url}`}`)),
+      btn("Remove", () => { $("#dlg").close(); doAction({ action: "remove-extension", name: inst.name, extension: x.id }); }, "btn btn-danger", { "aria-label": `Remove ${x.id}` }))));
+  } catch (e) { listed.replaceChildren(el("p", { class: "error" }, e.message)); }
 }
 
 function resetDialog(inst) {
