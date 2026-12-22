@@ -34,7 +34,7 @@ class MacCi(unittest.TestCase):
         self.addCleanup(t.cleanup)
         self.work = Path(t.name)
         self.m.HOME = self.work
-        self.m.time = mock.Mock(monotonic=self.m.time.monotonic, sleep=lambda s: None, time=lambda: 1, strftime=self.m.time.strftime)
+        self.m.time = mock.Mock(monotonic=self.m.time.monotonic, sleep=lambda s: None, time=lambda: 1, strftime=self.m.time.strftime, gmtime=self.m.time.gmtime)
 
     def test_only_our_own_runs(self) -> None:
         self.m.refuse_others(self.ours)
@@ -173,6 +173,9 @@ class MacCi(unittest.TestCase):
         probe = next(c.args[0] for c in vm.run.call_args_list if "nc -z" in c.args[0])
         for closed in ("10.0.0.1 80", "10.0.0.53 443", "192.168.5.2 22", "@192.168.5.3 github.com", "@192.168.5.2 this-mac.local"):
             self.assertIn(closed, probe)
+        asked = [c.args[0] for c in vm.run.call_args_list]
+        clock, dns = (next(i for i, x in enumerate(asked) if key in x) for key in ("date -u", "networksetup"))
+        self.assertLess(clock, dns)   # a jump of the clock later on stops lookups for up to a minute
         (self.work / "job-1.mark").unlink()
         self.assertIn("filter", self.start(fine, mark=False)[2])   # limactl lives on: only the missing mark tells
         for bad in ("reached 10.0.0.1 80\nonline\n", "Lima looked up localhost.\nonline\n", ""):

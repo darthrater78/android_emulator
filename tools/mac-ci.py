@@ -142,6 +142,9 @@ class Vm:
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         self.wait(mark.exists, 20, "the network filter isn't in")
         self.wait(lambda: self.run(DESKTOP, timeout=20).returncode == 0, 120, "no desktop session")
+        # A copy starts with the time its clean VM was switched off, and would jump to the right one in the middle of a job.
+        if self.run(f"sudo date -u {time.strftime('%m%d%H%M%Y.%S', time.gmtime())}").returncode != 0:
+            raise Fail(f"{self.name}: its clock couldn't be set")
         # The filter lets nothing ask through Lima's own DNS server, which would look names up on this Mac.
         # Set on every connection, since the first in the list isn't always the one in use. The network's own domain name
         # stays out of the VM, because its logs are public: a made-up one takes its place.
