@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -41,7 +42,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 VERSION = "@@VERSION@@"
 REPO_URL = "@@REPO_URL@@"
@@ -74,6 +75,8 @@ SETTINGS_FILE = STATE / "settings.json"
 SAVED_EXTENSIONS_FILE = STATE / "extensions.json"
 TOLD_FILE = STATE / "told.json"   # the version this Mac was last told about
 LOCK_FILE = STATE / "lock"
+PARTS_LOCK = STATE / "parts.lock"   # held while a part of Chromebooks downloads, which a starting one does without the lock above
+RESTORE_JOURNAL = STATE / "restoring.json"   # present only while a snapshot restore swaps files
 ADB_SOCK = RUN / "adb.sock"
 PORT_FILE = RUN / "manager.port"   # its size is the manager's port, which the filter keeps Android away from
 
@@ -199,8 +202,8 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> None:
-    """Atomic, private write (0600)."""
+def stage_json(path: Path, data: Any) -> Path:
+    """Writes a private (0600), fsynced temp file next to path, ready for os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
     try:
@@ -210,9 +213,19 @@ def write_json(path: Path, data: Any) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        return Path(tmp)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Atomic, private write (0600)."""
+    tmp = stage_json(path, data)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
         raise
 
 
@@ -324,36 +337,75 @@ def adb(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
 class Lock:
     """The install-wide lock every changing command holds (the page shows it as busy)."""
 
-    def __init__(self, wait: int = 0) -> None:
-        self.wait = wait   # seconds
+    def __init__(self, wait: float = 0.2, inherit: bool = False, recover: bool = True) -> None:
+        self.wait = wait   # seconds; small default rides out a transient is_busy() probe
+        self.inherit = inherit
+        self.recover = recover
+
+    def _finish_enter(self) -> "Lock":
+        if self.recover:
+            try:
+                recover_restore()
+            except BaseException as e:
+                self.__exit__()
+                if isinstance(e, OSError):
+                    raise Fail(f"A snapshot was being restored when it broke off, and that can't be undone yet: {e}. "
+                               "If the disk is full, make room, for example with Clean up. Then try again.") from None
+                raise
+        return self
 
     def __enter__(self) -> "Lock":
+        if self.inherit:
+            raw = os.environ.pop("AEMU_LOCK_FD", "")
+            if raw.isdigit():
+                fd = int(raw)
+                try:
+                    if LOCK_FILE.exists() and os.path.samestat(os.fstat(fd), LOCK_FILE.stat()):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        os.set_inheritable(fd, False)
+                        self.f = os.fdopen(fd, "a+", encoding="utf-8")
+                        return self._finish_enter()
+                except OSError:
+                    pass
         STATE.mkdir(parents=True, exist_ok=True)
         self.f = open(LOCK_FILE, "a+", encoding="utf-8")
-        end = time.monotonic() + self.wait
+        end, told = time.monotonic() + self.wait, False
+        step = 0.02 if self.wait < 1 else 0.2
         while True:
             try:
                 fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
-            except OSError:
+                return self._finish_enter()
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    self.f.close()
+                    raise
                 if time.monotonic() >= end:
                     self.f.close()
                     raise Fail("Another change is running. Try again when it's done.") from None
-            time.sleep(0.2)
+                if self.wait >= 1 and not told:
+                    say("Waiting for another change to finish...")
+                    told = True
+            time.sleep(step)
 
     def __exit__(self, *exc: Any) -> None:
-        fcntl.flock(self.f, fcntl.LOCK_UN)
-        self.f.close()
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
 
 
 def is_busy() -> bool:
-    if not LOCK_FILE.exists():
+    try:
+        f = open(LOCK_FILE, "rb")
+    except FileNotFoundError:
         return False
-    with open(LOCK_FILE, "a+", encoding="utf-8") as f:
+    with f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
         fcntl.flock(f, fcntl.LOCK_UN)
     return False
 
@@ -412,9 +464,17 @@ def write_plist(path: Path, label: str, args: list[str], log: Path, keep_alive: 
     if env:
         data["EnvironmentVariables"] = env
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        plistlib.dump(data, f)
-    path.chmod(0o600)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            plistlib.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def device_label(name: str) -> str:
@@ -886,6 +946,9 @@ def require_filter(d: dict[str, Any], stop: threading.Event, asked: threading.Ev
 
 
 def cmd_run(name: str) -> int:
+    if RESTORE_JOURNAL.exists():
+        with Lock():
+            pass
     d, s = find_device(name), settings()
     if is_chromebook(d):
         return run_chromebook(d)
@@ -931,9 +994,29 @@ def cmd_run(name: str) -> int:
 # Each one is a Debian VM (Lima, on Apple's own virtualization) that runs ChromeOS on a virtual screen. The VM shares no
 # files with the Mac, and only Lima's own SSH port shows up on it, on loopback: the screen is a Unix socket in the VM, which Lima's SSH connection carries
 # to RUN/screen-NAME.sock, and the manager shows that to whoever is signed in. src/macos/chromebook.sh sets up the inside.
+@contextlib.contextmanager
+def parts_lock(wait: bool) -> Iterator[None]:
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(PARTS_LOCK, "a", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                raise Fail("A download for a Chromebook is still running. Try again when it's done.") from None
+            say("Waiting for another download or Clean up to finish...")
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def install_part(what: str, url: str, sha256: str, dest: Path) -> None:
     if dest.exists():
         return
+    with parts_lock(wait=True):
+        if not dest.exists():   # another Chromebook may just have fetched it
+            fetch_part(what, url, sha256, dest)
+
+
+def fetch_part(what: str, url: str, sha256: str, dest: Path) -> None:
     CHROMEOS.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=str(CHROMEOS), prefix=".tmp-") as tmp:
         got = Path(tmp) / "download"
@@ -948,11 +1031,20 @@ def install_part(what: str, url: str, sha256: str, dest: Path) -> None:
         os.replace(got, dest)
 
 
-def install_chromebook_parts() -> None:
-    """Shared by all Chromebooks, so only the first one downloads them."""
+def install_lima() -> None:
     install_part(f"Lima {LIMA_VER}", LIMA_URL, LIMA_SHA256, LIMA)
-    install_part("Debian 13", LINUX_URL, LINUX_SHA256, LINUX)
+
+
+def install_chromeos() -> None:
     install_part(f"ChromeOS build {CHROMEOS_BUILD}", CHROMEOS_URL, CHROMEOS_SHA256, CHROMEOS_ZIP)
+
+
+def install_chromebook_parts() -> None:
+    """All that a new Chromebook is made from. They share it, so only the first one downloads it. One that exists has its own
+    copy of most, and asks only for what it lacks: it has to start without a connection too."""
+    install_lima()
+    install_part("Debian 13", LINUX_URL, LINUX_SHA256, LINUX)
+    install_chromeos()
 
 
 def limactl(args: list[str], timeout: int = 60, **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -971,8 +1063,8 @@ def vm_answers(d: dict[str, Any], cmd: tuple[str, ...] = ("true",)) -> bool:
 
 
 def chromeos_is_up(d: dict[str, Any]) -> bool:
-    """ChromeOS itself, not only the still black virtual screen: Rosetta first translates it, which can take a minute the
-    first time. Its helper processes ("zygotes") start right after that."""
+    """ChromeOS itself, not only the still black virtual screen: Rosetta translates it first, which
+    takes a while. Its helper processes ("zygotes") start right after that."""
     return vm_answers(d, ("pgrep", "-f", "--", "--type=zygote")) and screen_answers(d["name"])
 
 
@@ -1068,18 +1160,26 @@ def note_vm_info(d: dict[str, Any], **seen: Any) -> None:
     write_json(vm_info_file(d), {**vm_info(d), **seen})
 
 
+VM_STATUS = """echo "BUILD=$(cat /opt/chromeos/.build 2>/dev/null)"
+echo "SETUP=$(cat /var/lib/aemu-setup 2>/dev/null)\""""
+
+
 def set_up_vm(d: dict[str, Any], update: bool = False) -> None:
     """Installs ChromeOS in the VM unless this exact setup is already there. A Chromebook keeps the ChromeOS it has, also
     when this app knows a newer one, until someone asks for the update."""
-    have = in_vm(d, ["cat", "/opt/chromeos/.build"]).stdout.strip()
+    seen = dict(x.split("=", 1) for x in in_vm(d, ["sh", "-c", VM_STATUS]).stdout.splitlines() if "=" in x)
+    have = seen.get("BUILD", "")
+    if "SETUP" not in seen:   # no answer mustn't pass for a missing ChromeOS, which would bring an update nobody asked for
+        raise Fail("Linux in the VM didn't say what it has. Press Start to try again.")
     build = have if have.isdigit() and not update else CHROMEOS_BUILD
     mark = setup_mark(build)
-    if in_vm(d, ["cat", "/var/lib/aemu-setup"]).stdout.strip() == mark:
+    if seen["SETUP"] == mark:
         if vm_info(d).get("build") != build:   # the note was lost
             note_vm_info(d, build=build, version=CHROMEOS_VERSION if build == CHROMEOS_BUILD else "")
         return
     say("[android-emu] Installing or updating what this Chromebook needs. The first time takes a few minutes.")
     if build != have:
+        install_chromeos()
         for left in (2, 1, 0):   # right after its first boot, the VM sometimes isn't ready for it yet
             with open(CHROMEOS_ZIP, "rb") as f:
                 p = in_vm(d, ["sudo", "dd", "of=/var/tmp/chromeos.zip", "bs=1M", "status=none"], timeout=600, stdin=f)
@@ -1100,8 +1200,8 @@ def set_up_vm(d: dict[str, Any], update: bool = False) -> None:
 
 # Debian installs its security updates by itself, once a day. These two are for the rest. Another apt may be at work.
 LINUX_LISTS = """for try in $(seq 60); do
-  apt-get update -q >/dev/null 2>/var/tmp/apt.err && break
-  if [ "$try" = 60 ] || ! grep -q 'get lock' /var/tmp/apt.err; then cat /var/tmp/apt.err >&2; exit 1; fi
+  apt-get update -q >/dev/null 2>/run/aemu-apt.err && break
+  if [ "$try" = 60 ] || ! grep -q 'get lock' /run/aemu-apt.err; then cat /run/aemu-apt.err >&2; exit 1; fi
   sleep 5
 done
 """
@@ -1176,7 +1276,7 @@ def cmd_update_chromeos(name: str) -> None:
         if not newer_chromeos(d):
             say(f"{name} has the newest ChromeOS this app was tested with, or a newer one.")
             return
-        install_chromebook_parts()
+        install_chromeos()
         say(f"Updating {name} to ChromeOS {CHROMEOS_VERSION}. Its windows close; its files, settings and extensions stay.")
         set_up_vm(d, update=True)
         say("Opening it. The first time takes up to a minute longer...")
@@ -1301,15 +1401,35 @@ def wait_for(ready: Any, asked: threading.Event, timeout: int, what: str) -> Non
             raise Fail(f"{what} didn't answer in {timeout // 60} minutes.")
 
 
+VM_CRASHED = "macOS's virtualization crashed while starting the Chromebook. Start it again."
+
+
+def vm_log(d: dict[str, Any]) -> Path:
+    return VMS / d["vm"] / "ha.stderr.log"
+
+
+def vm_crashed(d: dict[str, Any]) -> bool:
+    """Lima only notes it, and goes on waiting for Linux."""
+    try:
+        return "VirtualMachineStateError" in vm_log(d).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threading.Event, failed: threading.Event) -> None:
     """Beside the VM: waits for Linux, sets ChromeOS up if needed, and reports the device as running once its screen is there."""
     try:
-        wait_for(lambda: vm_answers(d), asked, 300, "Linux")
+        # Not at its first answer: on a new VM, Lima still installs what it needs then, and opens its connection again after.
+        wait_for(lambda: vm_crashed(d) or vm_answers(d, ("test", "-e", "/run/lima-boot-done")), asked, 600, "Linux")
+        if vm_crashed(d):
+            raise Fail(VM_CRASHED)
         if not asked.is_set():
             set_up_vm(d)
             say("[android-emu] opening ChromeOS")
             apply_extensions(d)
-            wait_for(lambda: chromeos_is_up(d), asked, 300, "ChromeOS")
+            wait_for(lambda: vm_crashed(d) or chromeos_is_up(d), asked, 300, "ChromeOS")
+            if vm_crashed(d):
+                raise Fail(VM_CRASHED)
         if not asked.is_set():
             write_json(RUN / f"{d['name']}.json", {**info, "ready": True})
             say("[android-emu] ChromeOS is running")
@@ -1317,7 +1437,7 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
                 count_linux_updates(d, False)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         if not asked.is_set():
-            say(f"[android-emu] {e}")
+            say(f"[android-emu] {VM_CRASHED if vm_crashed(d) else e}")   # whatever failed in the VM, that is why
             failed.set()
             asked.set()
 
@@ -1332,7 +1452,8 @@ def run_chromebook(d: dict[str, Any]) -> int:
     say(f"[android-emu] network profile: {profile_of(d)}")
     say(f"[android-emu] starting {name} (Linux VM {d['vm']}, DNS: {', '.join(dns) or 'the Mac settings'})")
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
-    screen_socket(name).unlink(missing_ok=True)
+    for old in (screen_socket(name), vm_log(d)):
+        old.unlink(missing_ok=True)
     # The same filter as Android's: from the VM, the Mac's loopback address is in reach (192.168.5.2), and with it the
     # manager's page that needs no sign-in.
     env = {**os.environ, "LIMA_HOME": str(VMS), **filter_env(d, dns)}
@@ -1385,9 +1506,14 @@ def sync_autostart() -> None:
 
 
 def cmd_autostart(name: str, on: bool) -> None:
-    find_device(name)
-    remember(name, "autostart", on)
-    sync_autostart()
+    with Lock():
+        devs = devices()
+        d = next((x for x in devs if x["name"] == name), None)
+        if d is None:
+            raise Fail(f"No device named {name}.")
+        d["autostart"] = on
+        save_devices(devs)
+        sync_autostart()
     say(f"{name} starts {'when you log in to this Mac' if on else 'only when you start it'}.")
 
 
@@ -1408,7 +1534,7 @@ def start(d: dict[str, Any]) -> None:
     if is_chromebook(d):
         if not (VMS / d["vm"] / "lima.yaml").exists():
             raise Fail(f"The Linux VM of {d['name']} is gone: reset the Chromebook, or remove it.")
-        install_chromebook_parts()
+        install_lima()
     elif not has_image(image_of(d)):
         raise Fail(f"{android_name(image_of(d))} isn't installed: use Updates in the page, or --update-sdk.")
     if not NETFILTER.exists():
@@ -1420,6 +1546,8 @@ def start(d: dict[str, Any]) -> None:
     device_agent(d)
     if not agent_state(device_label(d["name"]))["pid"]:
         agent_unload(device_label(d["name"]))   # launchd keeps a stopped device's old rules until it is loaded again
+        for left in (filter_mark(d["name"]), RUN / f"{d['name']}.json"):   # by a power loss: they'd say it is up already, with the filter in
+            left.unlink(missing_ok=True)
     agent_load(device_plist(d["name"]), device_label(d["name"]))
     say(f"Started {d['name']}.")
 
@@ -1435,7 +1563,7 @@ def targets(name: str) -> list[dict[str, Any]]:
 
 
 def cmd_service(verb: str, name: str) -> None:
-    with Lock():
+    with Lock(recover=verb != "stop"):
         for d in targets(name):
             if verb in ("stop", "restart"):
                 stop(d)
@@ -1544,10 +1672,11 @@ def cmd_reset(name: str, size: str | None) -> None:
         if d is None:
             raise Fail(f"No device named {name}.")
         was = device_state(d) in ("active", "activating")
+        new_size = checked_int(size, CHROMEBOOK_MIN_SIZE if is_chromebook(d) else 2, 512, "Storage") or d["size"]
         if is_chromebook(d):
             install_chromebook_parts()   # first: without a connection, nothing is erased
         stop(d)
-        d["size"] = checked_int(size, CHROMEBOOK_MIN_SIZE if is_chromebook(d) else 2, 512, "Storage") or d["size"]
+        d["size"] = new_size
         forget_settings(d)
         save_devices(devs)
         if is_chromebook(d):
@@ -1576,6 +1705,12 @@ def cmd_remove(name: str, purge: bool) -> None:
             say(f"Removed {name}. Its data stays until Clean up.")
 
 
+# Airplane mode on and off again, which drops every connection. Each half can fail on its own.
+STILL_IN_AIRPLANE_MODE = 3
+CUT_ANDROID = ("cmd connectivity airplane-mode enable; r=$?; sleep 1; "
+               f"cmd connectivity airplane-mode disable || exit {STILL_IN_AIRPLANE_MODE}; [ $r = 0 ]")
+
+
 def cmd_profile(name: str, profile: str | None) -> None:
     """Live switch: the filter checks the profile for every connection Android opens."""
     if profile is None:
@@ -1587,19 +1722,30 @@ def cmd_profile(name: str, profile: str | None) -> None:
             raise Fail(f"No device named {name}.")
         if profile != "home" and not NETFILTER.exists():
             raise Fail(NO_FILTER)
-        running = device_state(d) == "active"
+        state = device_state(d)
+        running = state in ("active", "activating")   # a new Chromebook installs for minutes, already online
         if profile != "home" and running and not filter_mark(name).exists():
+            if state == "activating":
+                raise Fail(f"{name} is only just starting. Try again in a moment.")
             raise Fail(f"{name} started before this feature was installed: restart it once, then try again.")
         d["profile"] = profile
         save_devices(devs)
         if running and filter_mark(name).exists():
             set_profile_file(d)
             # Drops what is already connected, as when changing networks: open connections aren't checked again.
-            if is_chromebook(d):
-                cut_connections(d)
-                say(f"Network profile of {name}: {profile}.")
-                return
-            adb_out(d, "cmd connectivity airplane-mode enable; sleep 1; cmd connectivity airplane-mode disable")
+            not_cut = f"{name} now uses {profile}, but what it had already connected to couldn't be cut off. Restart it to be sure."
+            try:
+                if is_chromebook(d):
+                    cut_connections(d)
+                    code = 0
+                else:
+                    code = adb(["-s", serial_of(d), "shell", CUT_ANDROID], timeout=20).returncode
+            except (Fail, subprocess.TimeoutExpired):
+                code = 1
+            if code == STILL_IN_AIRPLANE_MODE:
+                raise Fail(f"{name} now uses {profile}, but Android may still be in airplane mode. Turn it off there, in Quick settings.")
+            if code and profile != "home":
+                raise Fail(not_cut)
     say(f"Network profile of {name}: {profile}.")
 
 
@@ -1610,11 +1756,21 @@ def paused(d: dict[str, Any]) -> Iterator[None]:
     was = device_state(d) in ("active", "activating")
     if was:
         stop(d)
+    failed = False
     try:
         yield
+    except BaseException:
+        failed = True
+        raise
     finally:
         if was:
-            start(d)
+            if failed:
+                try:
+                    start(d)
+                except (Fail, OSError, subprocess.SubprocessError) as e:
+                    say(f"Couldn't start {d['name']} again: {e}")
+            else:
+                start(d)
 
 
 def copy_disks(src: Path, dst: Path) -> None:
@@ -1687,43 +1843,96 @@ def take_snapshot(d: dict[str, Any], snap: str) -> None:
         raise
 
 
-def put_back(d: dict[str, Any], snap: str, save: Callable[[], None]) -> None:
-    """Of a stopped device: its disks, storage size and Android version. `save` stores the device list. All of it, or it
-    keeps what it had: never the disks of one time with the settings of another."""
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _rollback_restore(journal: dict[str, Any]) -> None:
+    """Puts every live path back as it was before a snapshot restore started."""
+    for part in journal["parts"]:
+        here, kept = Path(part["here"]), Path(part["kept"])
+        if part["had_here"]:
+            if kept.exists():
+                if here.exists():
+                    _remove_path(here)
+                os.replace(kept, here)
+        elif here.exists():
+            _remove_path(here)
+    shutil.rmtree(Path(journal["new"]), ignore_errors=True)
+    shutil.rmtree(Path(journal["old"]), ignore_errors=True)
+    RESTORE_JOURNAL.unlink(missing_ok=True)
+    Path(journal["staged"]).unlink(missing_ok=True)   # last: while the journal exists, staged tells recovery to roll back
+
+
+def recover_restore() -> None:
+    """Finishes or rolls back a snapshot restore interrupted by a crash before anything else touches live files."""
+    if not RESTORE_JOURNAL.exists():
+        return
+    j = read_json(RESTORE_JOURNAL, None)
+    if not isinstance(j, dict) or not all(k in j for k in ("new", "old", "staged", "parts")):
+        return
+    if Path(j["staged"]).exists():
+        _rollback_restore(j)   # devices.json was never replaced, so roll back every swapped file
+    else:
+        shutil.rmtree(Path(j["new"]), ignore_errors=True)
+        shutil.rmtree(Path(j["old"]), ignore_errors=True)
+        RESTORE_JOURNAL.unlink(missing_ok=True)
+
+
+def put_back(d: dict[str, Any], snap: str, devs: list[dict[str, Any]]) -> None:
+    """Of a stopped device: its disks, storage size and Android version. All of it, or it keeps what it had: never
+    the disks of one time with the settings of another. Under Lock, which first finishes a restore that was interrupted."""
     src, name = snapshot_dir(d["name"], snap), d["name"]
     meta, before = read_json(src / "meta.json", {}), dict(d)
     home = VMS / d["vm"] if is_chromebook(d) else avd_home(name)
     new, old = home / "restore.new", home / "restore.old"
     for left in (new, old):
         shutil.rmtree(left, ignore_errors=True)
-    if is_chromebook(d):
-        copy_vm(src / "vm", new)
-        old.mkdir()
-        parts = [(home / part, new / part, old / part) for part in VM_STATE]
-        d["size"], d["extensions"] = meta.get("size", d["size"]), meta.get("extensions", {})
-    else:
-        copy_disks(src / "avd", new)
-        parts = [(avd_dir(name), new, old)]
-        d["animations_off"] = bool(meta.get("animations_off"))
-        d["size"], d["image"] = meta.get("size", d["size"]), meta.get("image", FIRST_IMAGE[d["type"]])
-    moved: list[tuple[Path, Path]] = []
+    staged: Path | None = None
+    journal: dict[str, Any] | None = None
     try:
+        if is_chromebook(d):
+            copy_vm(src / "vm", new)
+            old.mkdir()
+            parts = [(home / part, new / part, old / part) for part in VM_STATE]
+            d["size"], d["extensions"] = meta.get("size", d["size"]), meta.get("extensions", {})
+        else:
+            copy_disks(src / "avd", new)
+            parts = [(avd_dir(name), new, old)]
+            d["animations_off"] = bool(meta.get("animations_off"))
+            d["size"], d["image"] = meta.get("size", d["size"]), meta.get("image", FIRST_IMAGE[d["type"]])
+        staged = stage_json(DEVICES_FILE, sorted(devs, key=lambda x: x["slot"]))
+        journal = {"new": str(new), "old": str(old), "staged": str(staged),
+                   "parts": [{"here": str(h), "kept": str(k), "had_here": h.exists()} for h, _, k in parts]}
+        write_json(RESTORE_JOURNAL, journal)
         for here, there, kept in parts:
             for a, b in ((here, kept), (there, here)):
                 if a.exists():
                     os.replace(a, b)
-                    moved.append((a, b))
-        save()
+        os.replace(staged, DEVICES_FILE)
     except BaseException:
-        for a, b in reversed(moved):
-            os.replace(b, a)
-        shutil.rmtree(old, ignore_errors=True)   # everything is out of it again
+        if journal is not None and staged is not None and not staged.exists():   # interrupted, but the snapshot is in place already
+            with contextlib.suppress(OSError):
+                recover_restore()
+            raise
         d.clear()
         d.update(before)
+        if journal is not None:
+            try:
+                _rollback_restore(journal)
+            except OSError as e:
+                shutil.rmtree(new, ignore_errors=True)   # free space; keep old, staged and journal so recovery finishes later
+                say(f"Couldn't finish rolling back {name} ({e}); it will recover on the next run.")
+        else:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+            shutil.rmtree(old, ignore_errors=True)
+            shutil.rmtree(new, ignore_errors=True)
         raise
-    finally:
-        shutil.rmtree(new, ignore_errors=True)
-    shutil.rmtree(old, ignore_errors=True)
+    recover_restore()   # all is in place: only clears up
 
 
 def cmd_snapshot(name: str, snap: str | None) -> None:
@@ -1751,7 +1960,7 @@ def cmd_restore(name: str, snap: str) -> None:
         if not is_chromebook(d):
             ensure_image(str(meta.get("image") or FIRST_IMAGE[d["type"]]))
         with paused(d):
-            put_back(d, snap, lambda: save_devices(devs))
+            put_back(d, snap, devs)
         say(f"{name} is back to snapshot {snap}.")
 
 
@@ -1795,7 +2004,7 @@ def cmd_upgrade(name: str, version: str | None) -> None:
             stop(d)
         if not ok:
             if snap:
-                put_back(d, snap, lambda: save_devices(devs))
+                put_back(d, snap, devs)
             d["image"] = old
             save_devices(devs)
             prepare_avd(d)
@@ -1819,7 +2028,7 @@ def cmd_versions(kind: str | None, as_json: bool) -> None:
 
 
 def cmd_delete_snapshot(name: str, snap: str) -> None:
-    with Lock():
+    with Lock(recover=False):   # as with Clean up
         find_device(name)
         path = snapshot_dir(name, snap)
         if not path.exists():
@@ -2131,8 +2340,9 @@ def save_extension(ext: str, url: str | None, label: str) -> None:
         raise Fail("Saving needs a Chrome extension ID (32 letters, a to p) and an https update URL.")
     if not LABEL_RE.match(label):
         raise Fail("Give it a name of up to 40 characters.")
-    kept = [x for x in saved_extensions() if x["id"] != ext] + [{"id": ext, "url": url, "name": label}]
-    write_json(SAVED_EXTENSIONS_FILE, sorted(kept, key=lambda x: x["name"].casefold()))
+    with Lock():
+        kept = [x for x in saved_extensions() if x["id"] != ext] + [{"id": ext, "url": url, "name": label}]
+        write_json(SAVED_EXTENSIONS_FILE, sorted(kept, key=lambda x: x["name"].casefold()))
     say(f"Saved {label} for your other devices.")
 
 
@@ -2142,10 +2352,11 @@ def cmd_saved_extensions(as_json: bool) -> None:
 
 
 def cmd_forget_extension(ext: str) -> None:
-    saved = saved_extensions()
-    if ext not in {x["id"] for x in saved}:
-        raise Fail(f"{ext} isn't saved.")
-    write_json(SAVED_EXTENSIONS_FILE, [x for x in saved if x["id"] != ext])
+    with Lock():
+        saved = saved_extensions()
+        if ext not in {x["id"] for x in saved}:
+            raise Fail(f"{ext} isn't saved.")
+        write_json(SAVED_EXTENSIONS_FILE, [x for x in saved if x["id"] != ext])
     say("Forgotten. Devices that have it keep it.")
 
 
@@ -2382,7 +2593,7 @@ def cmd_address(ip: str | None, port: str | None) -> None:
         s["webui_ip"], s["webui_port"] = new_ip, new_port
         make_cert(new_ip)
         write_json(SETTINGS_FILE, s)
-    say(f"The manager moves to https://{new_ip}:{new_port}/ now; on this Mac also https://localhost:{new_port}/")
+    say(f"The manager moves to https://{new_ip}:{new_port}/ now; on this Mac also https://127.0.0.1:{new_port}/")
     restart_manager_later()
 
 
@@ -2397,7 +2608,7 @@ def restart_manager_later() -> None:
 def cmd_restart_manager(delay: bool) -> None:
     if delay:
         time.sleep(2)   # lets the page hear that this worked
-    with Lock():
+    with Lock(recover=False):   # Clean up on its page may be what makes room to undo a restore
         load_manager(settings())
     say("The manager was restarted.")
 
@@ -2425,8 +2636,12 @@ def cmd_break_glass() -> None:
     s = settings()
     port = s["webui_port"]
     if not manager_answers(port):
-        say("The manager doesn't answer: restarting it.")
-        load_manager(s)
+        with Lock(recover=False):   # as in cmd_restart_manager
+            s = settings()
+            port = s["webui_port"]
+            if not manager_answers(port):
+                say("The manager doesn't answer: restarting it.")
+                load_manager(s)
         end = time.monotonic() + 30
         while not manager_answers(port):
             if time.monotonic() > end:
@@ -2460,7 +2675,7 @@ def safe_rmtree(path: Path) -> None:
 
 
 def cmd_cleanup() -> None:
-    with Lock():
+    with Lock(recover=False), parts_lock(wait=False):   # it may be what makes room to undo a restore
         for item in leftovers_json():
             safe_rmtree(Path(item["path"]))
             say(f"Deleted {item['path']} ({item['size']}).")
@@ -2479,20 +2694,20 @@ def cmd_uninstall() -> None:
         os.setsid()   # started from the web page: leave the manager's process group, so stopping it doesn't stop us
     except OSError:
         pass
-    with Lock():
+    with Lock(recover=False):
         for plist in DEVICE_AGENTS.glob(f"{LABEL}.device.*.plist"):   # not the device list: it may be damaged
             agent_unload(plist.stem)
         agent_unload(f"{LABEL}.adb")
         keychain_delete()
-    say("Uninstalling: devices, SDK, manager, settings and logs. The page stops now.")
-    for name in ("autostart", "manager"):   # before the files go: a running manager would write new ones
-        agent_unload(f"{LABEL}.{name}")
-    for name in ("adb", "manager", "autostart"):
-        for folder in (AGENTS, DEVICE_AGENTS):
-            (folder / f"{LABEL}.{name}.plist").unlink(missing_ok=True)
-    remove_app()
-    shutil.rmtree(LOGS, ignore_errors=True)
-    shutil.rmtree(BASE, ignore_errors=True)
+        say("Uninstalling: devices, SDK, manager, settings and logs. The page stops now.")
+        for name in ("autostart", "manager"):   # before the files go: a running manager would write new ones
+            agent_unload(f"{LABEL}.{name}")
+        for name in ("adb", "manager", "autostart"):
+            for folder in (AGENTS, DEVICE_AGENTS):
+                (folder / f"{LABEL}.{name}.plist").unlink(missing_ok=True)
+        remove_app()
+        shutil.rmtree(LOGS, ignore_errors=True)
+        shutil.rmtree(BASE, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- install (manager, adb server, SDK)
@@ -2649,14 +2864,16 @@ def cmd_open() -> None:
     s = settings()
     try:
         if not manager_answers(s["webui_port"]):
-            with Lock():
-                load_manager(s)
+            with Lock(recover=False):   # as in cmd_restart_manager
+                s = settings()
+                if not manager_answers(s["webui_port"]):
+                    load_manager(s)
             end = time.monotonic() + 30
             while not manager_answers(s["webui_port"]):
                 if time.monotonic() > end:
                     raise Fail(f"The manager doesn't start. Its log: {LOGS / 'manager.log'}")
                 time.sleep(0.5)
-        run(["/usr/bin/open", f"https://localhost:{s['webui_port']}/local"], timeout=15, check=True)
+        run(["/usr/bin/open", f"https://127.0.0.1:{s['webui_port']}/local"], timeout=15, check=True)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         run(["/usr/bin/osascript", "-e", "on run argv", "-e", 'display alert "Android emulator manager" message (item 1 of argv) giving up after 60', "-e", "end run", "--", str(e)], timeout=90)
         raise
@@ -2722,8 +2939,9 @@ def cmd_install(a: argparse.Namespace) -> None:
         raise Fail("This installer is for Macs with Apple silicon.")
     if os.geteuid() == 0:
         raise Fail("Run the installer as yourself, not with sudo: everything goes in your own Library.")
-    with Lock(wait=600):   # its files are in place already, so it must not stop here
+    with Lock(wait=3600, inherit=True):   # install.sh already holds the lock and hands it over; fallback waits if run directly
         s = settings()
+        existing = any((x / f"{LABEL}.manager.plist").exists() for x in (AGENTS, DEVICE_AGENTS))   # not one that broke off
         if a.web_ui_ip is not None:
             if not IP_RE.match(a.web_ui_ip):
                 raise Fail("--web-ui-ip must be an IPv4 address of this Mac (127.0.0.1 = this Mac only).")
@@ -2735,7 +2953,7 @@ def cmd_install(a: argparse.Namespace) -> None:
             p.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(SETTINGS_FILE, s)
         install_scrcpy()
-        images = [] if a.no_image else sorted(images_in_use()) or installed_images()[-1:] or [pick_image("phone", None)]   # a first phone then starts without a download
+        images = [] if a.no_image else sorted(images_in_use()) or ([] if existing else installed_images()[-1:] or [pick_image("phone", None)])   # a first phone then starts without a download
         if sdk_complete(images):   # updated from the page, when asked: never under a running device
             say("Android's own components stay as they are; Updates on the page renews them.")
         else:
@@ -2749,7 +2967,7 @@ def cmd_install(a: argparse.Namespace) -> None:
             make_app()
         except (Fail, OSError) as e:   # everything else works without it
             say(f"WARNING: the app to double-click couldn't be made: {e}")
-    here = f"https://localhost:{s['webui_port']}/"
+    here = f"https://127.0.0.1:{s['webui_port']}/"
     say(f"\nandroid-emu {VERSION} is installed.\n  On this Mac:       {here}\n  Settings and help: {here}local (this Mac only, no sign-in)\n  Or open:           {APPLICATIONS / APP_NAME}")
     if s["webui_ip"] != "127.0.0.1":
         say(f"  On your network:   https://{s['webui_ip']}:{s['webui_port']}/")

@@ -110,6 +110,12 @@ class Manager(unittest.TestCase):
         for headers in ({"Transfer-Encoding": "chunked"}, {"Content-Length": "-1"}, {"Content-Length": "1e3"}):
             r = self.ask("POST", "/login", {**self.origin, **headers}, "", keep=True)
             self.assertTrue(r.startswith("HTTP/1.1 400"), (headers, r[:80]))
+        for raw_te in ("Transfer-Encoding: \r\nTransfer-Encoding: chunked\r\n", "Transfer-Encoding: \r\n"):
+            s = self.conn()
+            s.sendall((f"POST /login HTTP/1.1\r\nHost: {self.host}\r\nOrigin: https://{self.host}\r\n{raw_te}\r\n").encode())
+            r = self.read(s)
+            self.assertTrue(r.startswith("HTTP/1.1 400"), (raw_te, r[:80]))
+            self.assertIn("Connection: close", r)
         big = self.ask("POST", "/x", {"Origin": "https://evil.example", "Content-Length": "9999999"}, keep=True)
         self.assertIn("Connection: close", big)
 

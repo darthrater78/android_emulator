@@ -1,6 +1,6 @@
 # Android emulators and Chromebooks on a Mac, with a web manager
 
-[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22-2) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
+[Repository](https://github.com/darthrater78/android_emulator) · [Release notes for the current version](https://github.com/darthrater78/android_emulator/releases/tag/v2026.12.22-3) · [All releases](https://github.com/darthrater78/android_emulator/releases) · [Security](SECURITY.md)
 
 Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets and desktops** with the Google Play Store, and for **ChromeOS**, as virtual Chromebooks. You use them from any browser on your network.
 
@@ -17,7 +17,7 @@ Turn a Mac with Apple silicon into a host for virtual **Android phones, tablets 
 |---|---|---|---|
 | **What it is** | Android 14 or later | Google's desktop Android, a preview | ChromeOS's desktop and browser, from Google's open-source build. Not a real Chromebook |
 | **Best for** | Android apps | Android apps in windows | Websites and extensions in ChromeOS |
-| **Play Store, Android apps** | Yes | Yes | **No** |
+| **Play Store, Android apps** | Yes | Yes | **No** ([why](#why-a-chromebook-here-has-no-android-apps)) |
 | **Google account** | Yes | Yes | **No** |
 | **Chrome extensions** | **No** | Yes | Yes |
 | **Extensions from outside the Web Store** | **No** | Only locked in place | Yes |
@@ -87,7 +87,7 @@ Every version is installed and tried on fresh macOS 26 and 27 machines before it
 
 ### Use it from other computers
 
-1. On the Mac, open **Android emulator manager** (on the Desktop, in Spotlight, or in the Applications folder of your home folder), or `https://localhost:8443/local`.
+1. On the Mac, open **Android emulator manager** (on the Desktop, in Spotlight, or in the Applications folder of your home folder), or `https://127.0.0.1:8443/local`.
 2. Under **Address**, pick the Mac's network address and press **Move the manager**.
 3. On the other computer, open `https://<that address>:8443`.
 
@@ -177,6 +177,22 @@ It applies when a device next starts. If you had this app before the switch exis
 - **Linux updates:** ChromeOS runs on a small Linux. Its security updates install by themselves once a day, and this installs the rest.
 - **ChromeOS:** moves to the newest version tested with this app. It never changes by itself.
 
+#### Why a Chromebook here has no Android apps
+
+We built it, tried it, and left it out. It ran, but it didn't work like a real Chromebook, and that is the only reason to want it here.
+
+- **On a real Chromebook,** Android is part of ChromeOS: you sign in once, and its apps are in the launcher. Google's part that does this isn't in the open-source build this app uses.
+- **What we could add** was a separate Android (from the [Waydroid](https://waydro.id) project) beside ChromeOS. It had its own Google sign-in, files and settings, and its apps weren't in the launcher. Installing an app from an APK file put it in that same separate Android.
+- **So a test there says little** about how an app behaves on a real Chromebook. It doesn't help with extensions either: they work in Chrome, not in Android apps.
+- **It also had a price:** twice the memory, a bigger download, and a second system to keep safe and working.
+
+| To test | Use |
+|---|---|
+| A website or an extension in ChromeOS | A Chromebook here |
+| An Android app | A phone or tablet here |
+| An Android app in windows, with a mouse and keyboard | An Android desktop here |
+| How an Android app behaves on a Chromebook | A real Chromebook |
+
 ### Chrome extensions
 
 For Chromebooks and Android desktops. Open **Extensions**, under Manage on a Chromebook and under Controls on an Android desktop.
@@ -196,7 +212,7 @@ This guide has moved: [Pushing a Chrome extension to an Android desktop](docs/pu
 
 ## On the Mac itself
 
-**Android emulator manager** on the Mac opens settings and troubleshooting, and starts the manager first if it isn't running. The page is `https://localhost:8443/local`, **without a sign-in**. Type the whole address, with `https://` and `:8443`.
+**Android emulator manager** on the Mac opens settings and troubleshooting, and starts the manager first if it isn't running. The page is `https://127.0.0.1:8443/local`, **without a sign-in**. Type the whole address, with `https://` and `:8443`.
 
 - **You can** change the address, time zone and windows, start and stop devices, update, and read logs.
 - **You can't** see a device's screen, add a device or delete anything.
