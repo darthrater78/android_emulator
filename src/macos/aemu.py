@@ -999,9 +999,12 @@ def parts_lock(wait: bool) -> Iterator[None]:
     STATE.mkdir(parents=True, exist_ok=True)
     with open(PARTS_LOCK, "a", encoding="utf-8") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Fail("A download for a Chromebook is still running. Try again when it's done.") from None
+            if not wait:
+                raise Fail("A download for a Chromebook is still running. Try again when it's done.") from None
+            say("Waiting for another Chromebook's download to finish...")
+            fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
@@ -1197,8 +1200,8 @@ def set_up_vm(d: dict[str, Any], update: bool = False) -> None:
 
 # Debian installs its security updates by itself, once a day. These two are for the rest. Another apt may be at work.
 LINUX_LISTS = """for try in $(seq 60); do
-  apt-get update -q >/dev/null 2>/var/tmp/apt.err && break
-  if [ "$try" = 60 ] || ! grep -q 'get lock' /var/tmp/apt.err; then cat /var/tmp/apt.err >&2; exit 1; fi
+  apt-get update -q >/dev/null 2>/run/aemu-apt.err && break
+  if [ "$try" = 60 ] || ! grep -q 'get lock' /run/aemu-apt.err; then cat /run/aemu-apt.err >&2; exit 1; fi
   sleep 5
 done
 """
@@ -1398,6 +1401,9 @@ def wait_for(ready: Any, asked: threading.Event, timeout: int, what: str) -> Non
             raise Fail(f"{what} didn't answer in {timeout // 60} minutes.")
 
 
+VM_CRASHED = "macOS's virtualization crashed while starting the Chromebook. Start it again."
+
+
 def vm_log(d: dict[str, Any]) -> Path:
     return VMS / d["vm"] / "ha.stderr.log"
 
@@ -1416,12 +1422,14 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
         # Not at its first answer: on a new VM, Lima still installs what it needs then, and opens its connection again after.
         wait_for(lambda: vm_answers(d, ("test", "-e", "/run/lima-boot-done")) or vm_crashed(d), asked, 600, "Linux")
         if vm_crashed(d):
-            raise Fail("macOS's virtualization crashed while starting the VM. Start the Chromebook again.")
+            raise Fail(VM_CRASHED)
         if not asked.is_set():
             set_up_vm(d)
             say("[android-emu] opening ChromeOS")
             apply_extensions(d)
-            wait_for(lambda: chromeos_is_up(d), asked, 300, "ChromeOS")
+            wait_for(lambda: chromeos_is_up(d) or vm_crashed(d), asked, 300, "ChromeOS")
+            if vm_crashed(d):
+                raise Fail(VM_CRASHED)
         if not asked.is_set():
             write_json(RUN / f"{d['name']}.json", {**info, "ready": True})
             say("[android-emu] ChromeOS is running")
@@ -1429,7 +1437,7 @@ def bring_up_chromebook(d: dict[str, Any], info: dict[str, Any], asked: threadin
                 count_linux_updates(d, False)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         if not asked.is_set():
-            say(f"[android-emu] {e}")
+            say(f"[android-emu] {VM_CRASHED if vm_crashed(d) else e}")   # whatever failed in the VM, that is why
             failed.set()
             asked.set()
 
@@ -1538,6 +1546,7 @@ def start(d: dict[str, Any]) -> None:
     device_agent(d)
     if not agent_state(device_label(d["name"]))["pid"]:
         agent_unload(device_label(d["name"]))   # launchd keeps a stopped device's old rules until it is loaded again
+        filter_mark(d["name"]).unlink(missing_ok=True)   # left by a power loss, it would say that the filter is in already
     agent_load(device_plist(d["name"]), device_label(d["name"]))
     say(f"Started {d['name']}.")
 
@@ -1553,7 +1562,7 @@ def targets(name: str) -> list[dict[str, Any]]:
 
 
 def cmd_service(verb: str, name: str) -> None:
-    with Lock():
+    with Lock(recover=verb != "stop"):
         for d in targets(name):
             if verb in ("stop", "restart"):
                 stop(d)
@@ -1717,15 +1726,21 @@ def cmd_profile(name: str, profile: str | None) -> None:
         if running and filter_mark(name).exists():
             set_profile_file(d)
             # Drops what is already connected, as when changing networks: open connections aren't checked again.
+            not_cut = f"{name} now uses {profile}, but what it had already connected to couldn't be cut off. Restart it to be sure."
             if is_chromebook(d):
                 if state == "active" or vm_answers(d):
                     cut_connections(d)
                 elif profile != "home":
-                    raise Fail(f"{name} now uses {profile}, but what it had already connected to couldn't be cut off. Restart it to be sure.")
+                    raise Fail(not_cut)
                 say(f"Network profile of {name}: {profile}.")
                 return
             if state == "active":
-                adb_out(d, "cmd connectivity airplane-mode enable; sleep 1; cmd connectivity airplane-mode disable")
+                try:
+                    cut = adb(["-s", serial_of(d), "shell", "cmd connectivity airplane-mode enable && sleep 1; cmd connectivity airplane-mode disable"], timeout=20).returncode == 0
+                except subprocess.TimeoutExpired:
+                    cut = False
+                if not cut and profile != "home":
+                    raise Fail(not_cut)
     say(f"Network profile of {name}: {profile}.")
 
 
@@ -1894,6 +1909,10 @@ def put_back(d: dict[str, Any], snap: str, devs: list[dict[str, Any]]) -> None:
                     os.replace(a, b)
         os.replace(staged, DEVICES_FILE)
     except BaseException:
+        if journal is not None and staged is not None and not staged.exists():   # interrupted, but the snapshot is in place already
+            with contextlib.suppress(OSError):
+                recover_restore()
+            raise
         d.clear()
         d.update(before)
         if journal is not None:
@@ -2584,7 +2603,7 @@ def restart_manager_later() -> None:
 def cmd_restart_manager(delay: bool) -> None:
     if delay:
         time.sleep(2)   # lets the page hear that this worked
-    with Lock():
+    with Lock(recover=False):   # Clean up on its page may be what makes room to undo a restore
         load_manager(settings())
     say("The manager was restarted.")
 
@@ -2612,7 +2631,7 @@ def cmd_break_glass() -> None:
     s = settings()
     port = s["webui_port"]
     if not manager_answers(port):
-        with Lock():
+        with Lock(recover=False):   # as in cmd_restart_manager
             s = settings()
             port = s["webui_port"]
             if not manager_answers(port):
@@ -2840,7 +2859,7 @@ def cmd_open() -> None:
     s = settings()
     try:
         if not manager_answers(s["webui_port"]):
-            with Lock():
+            with Lock(recover=False):   # as in cmd_restart_manager
                 s = settings()
                 if not manager_answers(s["webui_port"]):
                     load_manager(s)

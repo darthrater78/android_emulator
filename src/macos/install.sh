@@ -87,7 +87,7 @@ rm -rf "$BASE/app.old"
 # Keeps the video helper, so the page works even if it can't be downloaded again now (its checksum is checked below).
 [ ! -f "$BASE/app/web-ui/scrcpy-server" ] || cp "$BASE/app/web-ui/scrcpy-server" "$tmp/app/web-ui/"
 [ ! -d "$BASE/app" ] || mv "$BASE/app" "$BASE/app.old"
-mv "$tmp/app" "$BASE/app"
+mv "$tmp/app" "$BASE/app" || { [ ! -d "$BASE/app.old" ] || mv "$BASE/app.old" "$BASE/app"; die "Couldn't replace the app's files."; }
 rm -rf "$BASE/app.old"
 
 # 4. The command the manager runs, then the real install.

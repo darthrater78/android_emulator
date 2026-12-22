@@ -118,8 +118,6 @@ class Manager(unittest.TestCase):
             self.assertIn("Connection: close", r)
         big = self.ask("POST", "/x", {"Origin": "https://evil.example", "Content-Length": "9999999"}, keep=True)
         self.assertIn("Connection: close", big)
-        big = self.ask("POST", "/x", {"Origin": "https://evil.example", "Content-Length": "9999999"}, keep=True)
-        self.assertIn("Connection: close", big)
 
     def test_signing_out_ends_device_connections(self) -> None:
         cookie = self.sign_in()

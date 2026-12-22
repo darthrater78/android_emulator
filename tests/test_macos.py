@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -180,6 +181,20 @@ class Backend(unittest.TestCase):
         with mock.patch.object(self.m, "vm_answers", return_value=False), mock.patch.object(self.m, "say") as said:
             self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
         self.assertIn("virtualization crashed", said.call_args.args[0])
+        crash = '"vm state change: `VirtualMachineStateError`"'
+        for when in ("chromeos_is_up", "set_up_vm"):   # later on: said at once too, and as the reason for whatever failed
+            asked.clear()
+            self.m.vm_log(d).unlink()
+
+            def crashes(*a: Any) -> bool:
+                self.m.vm_log(d).write_text(crash, encoding="utf-8")
+                if when == "set_up_vm":
+                    raise self.m.Fail("Couldn't copy ChromeOS")
+                return False
+            with mock.patch.object(self.m, "vm_answers", return_value=True), mock.patch.object(self.m, "set_up_vm"), mock.patch.object(self.m, "apply_extensions"), \
+                    mock.patch.object(self.m, "say") as said, mock.patch.object(asked, "wait", side_effect=AssertionError("it waited")), mock.patch.object(self.m, when, crashes):
+                self.m.bring_up_chromebook(d, {"pid": 1, "ready": False}, asked, failed)
+            self.assertIn("virtualization crashed", said.call_args.args[0])
 
     def test_chromebook_extensions(self) -> None:
         ext, url = "ddkjiahejlhfcafbddmgiahcphecmpfh", "https://a.example/u.xml?a=b%20c&d=e"
@@ -280,6 +295,33 @@ class Backend(unittest.TestCase):
                 mock.patch.object(self.m, "agent_state", return_value={"pid": 1}):
             self.m.start(d)
         self.assertEqual([c.args[3] for c in part.call_args_list], [self.m.LIMA])
+
+    def test_a_start_forgets_the_last_filter(self) -> None:
+        d = self.chromebook()
+        (self.m.VMS / d["vm"]).mkdir(parents=True, exist_ok=True)
+        (self.m.VMS / d["vm"] / "lima.yaml").touch()
+        self.m.NETFILTER.parent.mkdir(parents=True, exist_ok=True)
+        self.m.NETFILTER.touch()
+        self.m.RUN.mkdir(parents=True, exist_ok=True)
+        for pid in (1, None):   # running already, or not: then the mark is one that a power loss left
+            self.m.filter_mark("book").touch()
+            with mock.patch.object(self.m, "install_part"), mock.patch.object(self.m, "device_agent"), mock.patch.object(self.m, "agent_load"), \
+                    mock.patch.object(self.m, "agent_unload"), mock.patch.object(self.m, "agent_state", return_value={"pid": pid}):
+                self.m.start(d)
+            self.assertEqual(self.m.filter_mark("book").exists(), bool(pid))
+
+    def test_a_stricter_profile_says_when_android_keeps_its_connections(self) -> None:
+        self.m.save_devices([{"name": "tab", "type": "tablet", "slot": 1, "size": 8}])
+        self.m.NETFILTER.parent.mkdir(parents=True, exist_ok=True)
+        self.m.NETFILTER.touch()
+        self.m.RUN.mkdir(parents=True, exist_ok=True)
+        self.m.filter_mark("tab").touch()
+        for answer in (mock.Mock(returncode=1), subprocess.TimeoutExpired("adb", 20), mock.Mock(returncode=0)):
+            with mock.patch.object(self.m, "device_state", return_value="active"), mock.patch.object(self.m, "adb", side_effect=[answer, answer]):
+                self.m.cmd_profile("tab", "home")
+                with contextlib.nullcontext() if getattr(answer, "returncode", 1) == 0 else self.assertRaisesRegex(self.m.Fail, "couldn't be cut off"):
+                    self.m.cmd_profile("tab", "offline")
+            self.assertEqual(self.m.profile_file("tab").stat().st_size, self.m.NET_PROFILES.index("offline"))
 
     def test_a_profile_counts_while_a_chromebook_still_starts(self) -> None:
         self.chromebook()
@@ -1006,7 +1048,7 @@ class Backend(unittest.TestCase):
         staged = self.m.stage_json(self.m.DEVICES_FILE, [{**self.dev, "size": 99}])
         self.m.write_json(self.m.RESTORE_JOURNAL, {
             "new": str(new), "old": str(old), "staged": str(staged),
-            "parts": [{"here": str(avd), "there": str(new), "kept": str(old), "had_here": True}],
+            "parts": [{"here": str(avd), "kept": str(old), "had_here": True}],
         })
         with self.m.Lock():
             self.assertEqual((avd / "config.ini").read_text(encoding="utf-8"), "old")
@@ -1026,10 +1068,10 @@ class Backend(unittest.TestCase):
         self.m.write_json(self.m.RESTORE_JOURNAL, {
             "new": str(new_vm), "old": str(old_vm), "staged": str(staged),
             "parts": [
-                {"here": str(vm / "disk"), "there": str(new_vm / "disk"), "kept": str(old_vm / "disk"), "had_here": True},
-                {"here": str(vm / "vz-efi"), "there": str(new_vm / "vz-efi"), "kept": str(old_vm / "vz-efi"), "had_here": True},
-                {"here": str(vm / "aemu.json"), "there": str(new_vm / "aemu.json"), "kept": str(old_vm / "aemu.json"), "had_here": True},
-                {"here": str(vm / "ssh.known_hosts"), "there": str(new_vm / "ssh.known_hosts"), "kept": str(old_vm / "ssh.known_hosts"), "had_here": False},
+                {"here": str(vm / "disk"), "kept": str(old_vm / "disk"), "had_here": True},
+                {"here": str(vm / "vz-efi"), "kept": str(old_vm / "vz-efi"), "had_here": True},
+                {"here": str(vm / "aemu.json"), "kept": str(old_vm / "aemu.json"), "had_here": True},
+                {"here": str(vm / "ssh.known_hosts"), "kept": str(old_vm / "ssh.known_hosts"), "had_here": False},
             ],
         })
         (vm / "ssh.known_hosts").write_text("snap-ssh", encoding="utf-8")
@@ -1045,7 +1087,7 @@ class Backend(unittest.TestCase):
         (avd / "config.ini").write_text("committed", encoding="utf-8")
         self.m.write_json(self.m.RESTORE_JOURNAL, {
             "new": str(new), "old": str(old), "staged": str(self.m.STATE / ".tmp-gone"),
-            "parts": [{"here": str(avd), "there": str(new), "kept": str(old), "had_here": True}],
+            "parts": [{"here": str(avd), "kept": str(old), "had_here": True}],
         })
         with self.m.Lock():
             self.assertEqual((avd / "config.ini").read_text(encoding="utf-8"), "committed")
@@ -1149,6 +1191,75 @@ class Backend(unittest.TestCase):
             self.m.install_part("x", "https://x.example/", "", self.m.CHROMEOS / "x")
             self.m.install_part("x", "https://x.example/", "", self.m.CHROMEOS / "x")
         self.assertEqual(fetched.call_count, 1)
+
+    def test_a_restore_killed_at_any_step_is_old_or_new(self) -> None:
+        book = self.chromebook()
+        vm, snap = self.m.VMS / book["vm"], self.m.snapshot_dir("book", "before") / "vm"
+        for folder, said in ((vm, "old"), (snap, "snap")):
+            folder.mkdir(parents=True, exist_ok=True)
+            for part in self.m.VM_STATE[:3]:   # the fourth is in neither
+                (folder / part).write_text(said, encoding="utf-8")
+        self.m.write_json(snap.parent / "meta.json", {"size": 40})
+        size, seen, before = book["size"], set(), self.m.devices()
+        for step in range(40):
+            pid = os.fork()
+            if not pid:   # dies, as in a power loss, right before the step-th change
+                left = [step]
+
+                def deadly(real: Any) -> Any:
+                    def go(*a: Any, **kw: Any) -> Any:
+                        left[0] -= 1
+                        return os._exit(9) if left[0] < 0 else real(*a, **kw)
+                    return go
+                with contextlib.suppress(BaseException), mock.patch.object(os, "replace", deadly(os.replace)), mock.patch.object(os, "unlink", deadly(os.unlink)), \
+                        mock.patch.object(shutil, "rmtree", deadly(shutil.rmtree)), self.m.Lock():
+                    devs = self.m.devices()
+                    self.m.put_back(next(x for x in devs if x["name"] == "book"), "before", devs)
+                    os._exit(0)
+                os._exit(1)
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            self.assertIn(code, (0, 9))
+            with self.m.Lock():
+                pass
+            now = {(vm / part).read_text(encoding="utf-8") for part in self.m.VM_STATE[:3]}
+            self.assertIn((now, self.m.find_device("book")["size"]), (({"old"}, size), ({"snap"}, 40)), step)
+            self.assertFalse(self.m.RESTORE_JOURNAL.exists())
+            seen.add(now.pop())
+            for part in self.m.VM_STATE[:3]:
+                (vm / part).write_text("old", encoding="utf-8")
+            self.m.save_devices(before)
+            if code == 0:
+                break
+        self.assertEqual((code, seen), (0, {"old", "snap"}))
+        self.assertEqual([x.name for x in vm.iterdir() if x.name.startswith("restore")], [])   # a copy that never got used is gone too
+
+    def test_a_restore_interrupted_after_it_counts_is_kept(self) -> None:
+        book, real = self.chromebook(), os.replace
+        vm, snap = self.m.VMS / book["vm"], self.m.snapshot_dir("book", "before") / "vm"
+        for folder, said in ((vm, "old"), (snap, "snap")):
+            folder.mkdir(parents=True, exist_ok=True)
+            for part in self.m.VM_STATE:
+                (folder / part).write_text(said, encoding="utf-8")
+        self.m.write_json(snap.parent / "meta.json", {"size": 40})
+
+        def then_ctrl_c(a: Any, b: Any) -> None:
+            real(a, b)
+            if b == self.m.DEVICES_FILE:
+                raise KeyboardInterrupt
+        devs = self.m.devices()
+        with mock.patch.object(os, "replace", then_ctrl_c), self.assertRaises(KeyboardInterrupt), self.m.Lock():
+            self.m.put_back(next(x for x in devs if x["name"] == "book"), "before", devs)
+        self.assertEqual(((vm / "disk").read_text(encoding="utf-8"), self.m.find_device("book")["size"]), ("snap", 40))
+        self.assertFalse(self.m.RESTORE_JOURNAL.exists())
+
+    def test_the_installer_hands_its_lock_over(self) -> None:
+        code = "import importlib.util, sys; s = importlib.util.spec_from_file_location('aemu', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n" \
+               "with m.Lock(inherit=True):\n    print(m.is_busy(), m.LOCK_FILE)"
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "state").mkdir()
+            r = subprocess.run(["/bin/bash", "-c", 'exec 9>>"$AEMU_BASE/state/lock"; "$0" -I -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"; AEMU_LOCK_FD=9 exec "$0" -I -c "$1" "$2"',
+                                sys.executable, code, str(ROOT / "src/macos/aemu.py")], env={**os.environ, "AEMU_BASE": t}, capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.stdout.split(), r.stderr), (["True", f"{t}/state/lock"], ""))
 
     def test_install_sh_locks_and_swaps_safely(self) -> None:
         text = (ROOT / "src/macos/install.sh").read_text(encoding="utf-8")

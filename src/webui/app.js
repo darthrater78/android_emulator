@@ -667,7 +667,7 @@ function settingsDialog() {
       onchange: (e) => { localStorage.setItem("aemu.plain", e.target.checked ? "1" : "0"); applyPlain(); } }), "Plain background in this browser: no shapes, no robot"),
     el("hr"),
     S?.local ? el("p", { class: "small" }, "Address, port and troubleshooting are on ", el("a", { href: "/local" }, "this Mac's own page"), ".")
-      : el("p", { class: "hint" }, "Address and port can be changed only on the Mac itself, at localhost, so a mistake can't cut you off."),
+      : el("p", { class: "hint" }, "Address and port can be changed only on the Mac itself, on its own page, so a mistake can't cut you off."),
     el("div", { class: "row wrap" },
       btn("Copy diagnostics", () => diagnostics("copy")), btn("Download diagnostics", () => diagnostics("download")),
       btn("Clean up…", cleanupDialog),
